@@ -1,0 +1,195 @@
+// SAMFx - colour grading under ENB.
+// ENB replaces the game's colour processing with its own shader (enbeffect.fx), so the vanilla image space
+// settings do nothing there. ENB has a small SDK (functions exported from its d3d11.dll) that lets plugins read
+// and change the preset's parameters while the game runs. We find the preset's own saturation / contrast /
+// brightness parameters in enbseries\enbeffect.fx.ini and scale them, and put the originals back on reset.
+// Changes are never written to the preset files (unless the user presses Save in ENB's own menu).
+#include <SKSE/SKSE.h>
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <Windows.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "enb.h"
+
+namespace
+{
+	// ---- ENB SDK (version 1000+) ----
+	enum ENBParameterType : unsigned long
+	{
+		ENBParam_NONE = 0,
+		ENBParam_FLOAT = 1,
+		ENBParam_INT = 2,
+		ENBParam_HEX = 3,
+		ENBParam_BOOL = 4,
+		ENBParam_COLOR3 = 5,
+		ENBParam_COLOR4 = 6,
+		ENBParam_VECTOR3 = 7,
+		ENBParam_FORCEDWORD = 0x7fffffff
+	};
+	struct ENBParameter
+	{
+		unsigned char    Data[16];
+		unsigned long    Size;
+		ENBParameterType Type;
+	};
+	using GetSDKVersionFn = long (*)();
+	using GetParamFn = BOOL (*)(char*, char*, char*, ENBParameter*);
+	using SetParamFn = BOOL (*)(char*, char*, char*, ENBParameter*);
+
+	GetParamFn g_get = nullptr;
+	SetParamFn g_set = nullptr;
+	bool       g_tried = false;
+
+	enum class Kind { Saturation, Contrast, Brightness };
+	struct Param
+	{
+		std::string file;      // "enbeffect.fx"
+		std::string category;  // which category spelling ENB accepted ("" = null)
+		std::string key;       // UI name, e.g. "Saturation Day"
+		Kind        kind;
+		float       original;
+	};
+	std::vector<Param> g_params;
+	bool               g_changed = false;
+
+	std::string Lower(std::string s)
+	{
+		std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		return s;
+	}
+	std::string Trim(std::string s)
+	{
+		while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+		std::size_t i = 0;
+		while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+		return s.substr(i);
+	}
+
+	bool Load()
+	{
+		if (g_tried) return g_get && g_set;
+		g_tried = true;
+		for (const char* dll : { "d3d11.dll", "enbseries.dll", "d3d11_enb.dll" }) {
+			HMODULE m = GetModuleHandleA(dll);
+			if (!m) continue;
+			auto ver = reinterpret_cast<GetSDKVersionFn>(GetProcAddress(m, "ENBGetSDKVersion"));
+			auto get = reinterpret_cast<GetParamFn>(GetProcAddress(m, "ENBGetParameter"));
+			auto set = reinterpret_cast<SetParamFn>(GetProcAddress(m, "ENBSetParameter"));
+			if (ver && get && set) {
+				g_get = get;
+				g_set = set;
+				SKSE::log::info("ENB found in {} (SDK {})", dll, ver());
+				return true;
+			}
+		}
+		SKSE::log::info("ENB not found - colour grading uses the game's image space only");
+		return false;
+	}
+
+	bool GetFloat(const std::string& a_file, const std::string& a_cat, const std::string& a_key, float& a_out)
+	{
+		ENBParameter p{};
+		std::string  f = a_file, c = a_cat, k = a_key;
+		if (!g_get(f.data(), c.empty() ? nullptr : c.data(), k.data(), &p)) return false;
+		if (p.Type != ENBParam_FLOAT || p.Size < 4) return false;
+		std::memcpy(&a_out, p.Data, 4);
+		return true;
+	}
+	bool SetFloat(const Param& a_p, float a_v)
+	{
+		ENBParameter p{};
+		std::memcpy(p.Data, &a_v, 4);
+		p.Size = 4;
+		p.Type = ENBParam_FLOAT;
+		std::string f = a_p.file, c = a_p.category, k = a_p.key;
+		return g_set(f.data(), c.empty() ? nullptr : c.data(), k.data(), &p) != FALSE;
+	}
+
+	// Reads enbseries\enbeffect.fx.ini and asks ENB for every saturation / contrast / brightness key in it.
+	void Discover()
+	{
+		g_params.clear();
+		std::ifstream in("enbseries\\enbeffect.fx.ini");
+		if (!in) {
+			SKSE::log::warn("ENB: enbseries\\enbeffect.fx.ini not found");
+			return;
+		}
+		std::string line, section;
+		int         found = 0, rejected = 0;
+		while (std::getline(in, line)) {
+			line = Trim(line);
+			if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+			if (line.front() == '[') {
+				section = line.substr(1, line.find(']') - 1);
+				continue;
+			}
+			auto eq = line.find('=');
+			if (eq == std::string::npos) continue;
+			std::string key = Trim(line.substr(0, eq));
+			std::string lk = Lower(key);
+			Kind        kind;
+			if (lk.find("desat") != std::string::npos) continue;  // inverted meaning, leave alone
+			if (lk.find("saturation") != std::string::npos) kind = Kind::Saturation;
+			else if (lk.find("contrast") != std::string::npos) kind = Kind::Contrast;
+			else if (lk.find("brightness") != std::string::npos) kind = Kind::Brightness;
+			else continue;
+			// ENB's docs are thin on how shader parameters are addressed, so try the likely spellings
+			float v = 0.0f;
+			bool  ok = false;
+			for (const std::string& cat : { std::string(), section, std::string("ENBEFFECT.FX") }) {
+				if (GetFloat("enbeffect.fx", cat, key, v)) {
+					g_params.push_back({ "enbeffect.fx", cat, key, kind, v });
+					SKSE::log::info("ENB: [{}] {} = {:.3f} (category '{}')", section, key, v, cat);
+					ok = true;
+					++found;
+					break;
+				}
+			}
+			if (!ok) ++rejected;
+		}
+		SKSE::log::info("ENB: {} colour parameters usable, {} not readable", found, rejected);
+	}
+
+	float Scaled(const Param& a_p, float a_factor)
+	{
+		// parameters around 1 are multipliers; parameters around 0 are offsets
+		if (std::fabs(a_p.original) < 0.05f) return a_p.original + (a_factor - 1.0f);
+		return a_p.original * a_factor;
+	}
+}
+
+namespace Enb
+{
+	bool Apply(float a_saturation, float a_brightness, float a_contrast)
+	{
+		if (!Load()) return false;
+		if (!g_changed) Discover();  // fresh originals each time a grade starts
+		if (g_params.empty()) return false;
+		int ok = 0;
+		for (auto& p : g_params) {
+			float f = p.kind == Kind::Saturation ? a_saturation : p.kind == Kind::Contrast ? a_contrast : a_brightness;
+			if (SetFloat(p, Scaled(p, f))) ++ok;
+		}
+		g_changed = true;
+		SKSE::log::info("ENB: grade set on {}/{} parameters", ok, g_params.size());
+		return ok > 0;
+	}
+
+	void Restore()
+	{
+		if (!g_changed || !Load()) return;
+		for (auto& p : g_params) SetFloat(p, p.original);
+		g_changed = false;
+		SKSE::log::info("ENB: preset colours restored");
+	}
+}
