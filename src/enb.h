@@ -8,6 +8,6 @@ namespace Enb
 	// Puts the preset's own values back.
 	void Restore();
 	// Depth of field through the ENB preset's own settings (Kitsuune Advanced DoF names).
-	bool ApplyDof(float a_strength, float a_distance, float a_range);
+	bool ApplyDof(float a_strength, float a_distance, float a_range, float a_focusX = -1.0f, float a_focusY = -1.0f);
 	void RestoreDof();
 }
