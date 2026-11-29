@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include <spdlog/sinks/basic_file_sink.h>
+
 namespace
 {
 	struct Entry
@@ -254,7 +256,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.0"); }
+		void Call(Params& p) override { RetString(p, "1.1"); }
 	};
 
 	template <class T>
@@ -267,6 +269,11 @@ namespace
 
 	bool RegisterScaleform(RE::GFxMovieView* a_view, RE::GFxValue* a_root)
 	{
+		const char* url = "?";
+		if (a_view) {
+			if (auto* def = a_view->GetMovieDef(); def && def->GetFileURL()) url = def->GetFileURL();
+		}
+		SKSE::log::info("SAMFx: functions added to menu movie {}", url);
 		Add<CountFn>(a_view, a_root, "Count");
 		Add<NameFn>(a_view, a_root, "Name");
 		Add<FindFn>(a_view, a_root, "Find");
@@ -277,9 +284,32 @@ namespace
 	}
 }
 
+namespace
+{
+	void SetupLog()
+	{
+		auto dir = SKSE::log::log_directory();
+		if (!dir) return;
+		auto path = *dir / "SAMFx.log";
+		auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.string(), true);
+		auto log = std::make_shared<spdlog::logger>("SAMFx", std::move(sink));
+		log->set_level(spdlog::level::info);
+		log->flush_on(spdlog::level::info);
+		spdlog::set_default_logger(std::move(log));
+	}
+}
+
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	SKSE::GetScaleformInterface()->Register(RegisterScaleform, "SAMFx");
+	SetupLog();
+	SKSE::log::info("SAMFx 1.1 loaded");
+	auto* sf = SKSE::GetScaleformInterface();
+	if (!sf) {
+		SKSE::log::error("SAMFx: no Scaleform interface");
+		return true;
+	}
+	const bool ok = sf->Register(RegisterScaleform, "SAMFx");
+	SKSE::log::info("SAMFx: Scaleform register {}", ok ? "ok" : "FAILED");
 	return true;
 }
