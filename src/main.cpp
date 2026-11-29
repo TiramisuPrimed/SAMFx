@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -192,7 +193,10 @@ namespace
 		} else {
 			g_dof.focusX = g_dof.focusY = -1.0f;
 		}
-		SKSE::log::info("Focus on {}: distance {:.0f}, screen {:.2f} / {:.2f}", a_name, g_dof.distance, g_dof.focusX, g_dof.focusY);
+		static std::string lastFocus;
+		const std::string  msg = std::format("Focus on {}: distance {:.0f}, screen {:.2f} / {:.2f}", a_name, g_dof.distance, g_dof.focusX, g_dof.focusY);
+		if (msg != lastFocus) SKSE::log::info("{}", msg);
+		lastFocus = msg;
 		return true;
 	}
 	// writes our depth of field into the image space copy (only if this CommonLib build knows the fields)
@@ -509,6 +513,59 @@ namespace
 			if (p.retVal) p.retVal->SetBoolean(true);
 		}
 	};
+	// FocusPoint(x, y, strength 0..1, range): x/y 0..1 from the top left. ENB autofocuses on that spot;
+	// without ENB the distance comes from the character closest to that spot on screen.
+	class FocusPointFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			const float x = static_cast<float>(Num(p, 0, 0.5)), y = static_cast<float>(Num(p, 1, 0.5));
+			const float str = static_cast<float>(Num(p, 2, 0.6)), rng = static_cast<float>(Num(p, 3, 600.0));
+			SKSE::GetTaskInterface()->AddTask([x, y, str, rng] {
+				g_dof.on = true;
+				g_dof.strength = str;
+				g_dof.range = rng;
+				g_dof.focusX = std::clamp(x, 0.0f, 1.0f);
+				g_dof.focusY = std::clamp(y, 0.0f, 1.0f);
+				if (auto* cam = WorldCamera<RE::Main>()) {
+					float best = 0.15f;  // only characters within this much of the click count
+					auto  test = [&](RE::Actor* a) {
+						if (!a || !a->Is3DLoaded()) return;
+						RE::NiPoint3 hp = a->GetPosition();
+						hp.z += 90.0f * a->GetScale();
+						float sx, sy;
+						if (!Project(cam, hp, sx, sy)) return;
+						const float d = std::hypot(sx - g_dof.focusX, (1.0f - sy) - g_dof.focusY);
+						if (d < best) { best = d; g_dof.distance = cam->world.translate.GetDistance(hp); }
+					};
+					test(RE::PlayerCharacter::GetSingleton());
+					if (auto* pl = RE::ProcessLists::GetSingleton())
+						for (auto& h : pl->highActorHandles) test(h.get().get());
+				}
+				SKSE::log::info("Focus on screen point {:.2f} / {:.2f} (distance {:.0f})", g_dof.focusX, g_dof.focusY, g_dof.distance);
+				ApplyGrade();
+			});
+			if (p.retVal) p.retVal->SetBoolean(true);
+		}
+	};
+	// LocationName() -> where the player is: location, else cell, else worldspace ("" if unknown)
+	class LocationNameFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			std::string n;
+			if (auto* pc = RE::PlayerCharacter::GetSingleton()) {
+				if (auto* loc = pc->GetCurrentLocation(); loc && loc->GetFullName()) n = loc->GetFullName();
+				if (n.empty())
+					if (auto* cell = pc->GetParentCell(); cell && cell->GetFullName()) n = cell->GetFullName();
+				if (n.empty())
+					if (auto* ws = pc->GetWorldspace(); ws && ws->GetFullName()) n = ws->GetFullName();
+			}
+			RetString(p, n);
+		}
+	};
 	class ResetDofFn : public RE::GFxFunctionHandler
 	{
 	public:
@@ -522,7 +579,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.9c"); }
+		void Call(Params& p) override { RetString(p, "1.10"); }
 	};
 
 	template <class T>
@@ -558,6 +615,8 @@ namespace
 		Add<SetDofFn>(a_movie, &obj, "SetDof");
 		Add<ResetDofFn>(a_movie, &obj, "ResetDof");
 		Add<FocusCharFn>(a_movie, &obj, "FocusChar");
+		Add<FocusPointFn>(a_movie, &obj, "FocusPoint");
+		Add<LocationNameFn>(a_movie, &obj, "LocationName");
 		Add<VersionFn>(a_movie, &obj, "Version");
 		global.SetMember("SAMFx", obj);
 	}
@@ -600,7 +659,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.9c loaded");
+	SKSE::log::info("SAMFx 1.10 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
