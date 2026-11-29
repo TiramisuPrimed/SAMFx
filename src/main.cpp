@@ -18,6 +18,8 @@
 #include <fstream>
 #include <string>
 
+#include "enb.h"
+
 namespace
 {
 	std::string Lower(std::string s)
@@ -174,6 +176,9 @@ namespace
 	void ApplyGrade()
 	{
 		if (auto* ism = RE::ImageSpaceManager::GetSingleton()) ApplyGradeT(ism);
+		// ENB ignores the image space, so also scale the ENB preset's own colour parameters
+		if (g_grade.on) Enb::Apply(g_grade.saturation, g_grade.brightness, g_grade.contrast);
+		else Enb::Restore();
 	}
 
 	// ---------- Flash helpers ----------
@@ -293,7 +298,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.5"); }
+		void Call(Params& p) override { RetString(p, "1.6"); }
 	};
 
 	template <class T>
@@ -362,7 +367,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.5 loaded");
+	SKSE::log::info("SAMFx 1.6 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
