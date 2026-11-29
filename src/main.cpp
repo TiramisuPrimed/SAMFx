@@ -256,7 +256,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.1"); }
+		void Call(Params& p) override { RetString(p, "1.2"); }
 	};
 
 	template <class T>
@@ -273,7 +273,7 @@ namespace
 		if (a_view) {
 			if (auto* def = a_view->GetMovieDef(); def && def->GetFileURL()) url = def->GetFileURL();
 		}
-		SKSE::log::info("SAMFx: functions added to menu movie {}", url);
+		SKSE::log::debug("SAMFx: functions added to menu movie {}", url);
 		Add<CountFn>(a_view, a_root, "Count");
 		Add<NameFn>(a_view, a_root, "Name");
 		Add<FindFn>(a_view, a_root, "Find");
@@ -286,6 +286,44 @@ namespace
 
 namespace
 {
+	// SAM loads its movie without SKSE's Scaleform hook, so put our functions into it ourselves
+	// as _global.SAMFx whenever a menu whose movie is ScreenArcherMenu.swf opens.
+	void Inject(RE::GFxMovieView* a_movie)
+	{
+		RE::GFxValue global;
+		if (!a_movie->GetVariable(&global, "_global") || !global.IsObject()) {
+			SKSE::log::warn("SAMFx: could not reach _global in SAM's movie");
+			return;
+		}
+		RE::GFxValue obj;
+		a_movie->CreateObject(&obj);
+		RegisterScaleform(a_movie, &obj);
+		global.SetMember("SAMFx", obj);
+		SKSE::log::info("SAMFx: functions added to Screen Archer Menu");
+	}
+
+	class MenuSink : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+	{
+	public:
+		static MenuSink* Get()
+		{
+			static MenuSink s;
+			return &s;
+		}
+		RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
+		{
+			if (!a_event || !a_event->opening) return RE::BSEventNotifyControl::kContinue;
+			auto* ui = RE::UI::GetSingleton();
+			if (!ui) return RE::BSEventNotifyControl::kContinue;
+			auto menu = ui->GetMenu(a_event->menuName);
+			if (!menu || !menu->uiMovie) return RE::BSEventNotifyControl::kContinue;
+			auto*       def = menu->uiMovie->GetMovieDef();
+			std::string url = (def && def->GetFileURL()) ? def->GetFileURL() : "";
+			if (Lower(url).find("screenarcher") != std::string::npos) Inject(menu->uiMovie.get());
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+
 	void SetupLog()
 	{
 		auto dir = SKSE::log::log_directory();
@@ -303,7 +341,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.1 loaded");
+	SKSE::log::info("SAMFx 1.2 loaded");
 	auto* sf = SKSE::GetScaleformInterface();
 	if (!sf) {
 		SKSE::log::error("SAMFx: no Scaleform interface");
@@ -311,5 +349,13 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	}
 	const bool ok = sf->Register(RegisterScaleform, "SAMFx");
 	SKSE::log::info("SAMFx: Scaleform register {}", ok ? "ok" : "FAILED");
+	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
+		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
+			if (auto* ui = RE::UI::GetSingleton()) {
+				ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
+				SKSE::log::info("SAMFx: watching for Screen Archer Menu");
+			}
+		}
+	});
 	return true;
 }
