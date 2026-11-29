@@ -85,7 +85,7 @@ namespace
 	bool RowSolid(const Img& m, int y, int x0, int x1, const std::uint8_t* ref)
 	{
 		int bad = 0;
-		const int allow = std::max(2, (x1 - x0) * 3 / 100);
+		const int allow = (std::max)(2, (x1 - x0) * 3 / 100);
 		for (int x = x0; x < x1; ++x)
 			if (!Near(m.at(x, y), ref, 14) && ++bad > allow) return false;
 		return true;
@@ -93,7 +93,7 @@ namespace
 	bool ColSolid(const Img& m, int x, int y0, int y1, const std::uint8_t* ref)
 	{
 		int bad = 0;
-		const int allow = std::max(2, (y1 - y0) * 3 / 100);
+		const int allow = (std::max)(2, (y1 - y0) * 3 / 100);
 		for (int y = y0; y < y1; ++y)
 			if (!Near(m.at(x, y), ref, 14) && ++bad > allow) return false;
 		return true;
