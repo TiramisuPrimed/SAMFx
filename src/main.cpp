@@ -16,7 +16,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
+#include <vector>
 
 #include "enb.h"
 
@@ -95,6 +97,14 @@ namespace
 	// ---------- favourites: Data\SAM\CharacterFX\<name>.txt containing the spec ----------
 	const std::filesystem::path kFavDir = "Data\\SAM\\CharacterFX";
 	std::string                 g_lastSpec, g_lastName;
+	std::vector<std::string>    g_applied;  // effects put on since the last Clear (for Character FX presets)
+	void Track(const std::string& a_spec)
+	{
+		if (std::find(g_applied.begin(), g_applied.end(), a_spec) == g_applied.end()) g_applied.push_back(a_spec);
+	}
+
+	// ---------- presets: Data\SAM\Presets\<Screen|CharacterFX>\<name>.txt ----------
+	const std::filesystem::path kPresetDir = "Data\\SAM\\Presets";
 
 	std::string SafeName(std::string n)
 	{
@@ -109,6 +119,22 @@ namespace
 		if (p != std::string::npos) a = a.substr(p + 1);
 		if (a.size() > 4 && Lower(a.substr(a.size() - 4)) == ".txt") a = a.substr(0, a.size() - 4);
 		return a;
+	}
+
+	std::filesystem::path PresetFolder(const std::string& a_folder)
+	{
+		return kPresetDir / (a_folder == "CharacterFX" ? "CharacterFX" : "Screen");
+	}
+	std::string ReadAll(const std::filesystem::path& a_path)
+	{
+		std::ifstream f(a_path, std::ios::binary);
+		if (!f) return {};
+		std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+		while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+		std::string out;  // drop \r so Flash sees plain \n line breaks
+		for (char c : s)
+			if (c != '\r') out += c;
+		return out;
 	}
 
 	// ---------- colour grading through the game's image space ----------
@@ -205,6 +231,7 @@ namespace
 			if (!ApplySpec(spec, Arg(p, 1))) { RetString(p, ""); return; }
 			g_lastSpec = spec;
 			g_lastName = Arg(p, 2).empty() ? spec : Arg(p, 2);
+			Track(spec);
 			RetString(p, "ok");
 		}
 	};
@@ -215,6 +242,7 @@ namespace
 		void Call(Params& p) override
 		{
 			const std::string t = Arg(p, 0);
+			g_applied.clear();
 			SKSE::GetTaskInterface()->AddTask([t] {
 				if (auto* ref = FindTarget(t))
 					if (auto* pl = RE::ProcessLists::GetSingleton()) pl->StopAllMagicEffects(*ref);
@@ -253,6 +281,7 @@ namespace
 			ApplySpec(spec, Arg(p, 1));
 			g_lastSpec = spec;
 			g_lastName = name;
+			Track(spec);
 			RetString(p, name);
 		}
 	};
@@ -295,10 +324,83 @@ namespace
 			if (p.retVal) p.retVal->SetBoolean(true);
 		}
 	};
+	// PresetSave(folder, name, content) -> saved name ("" on failure). Same name overwrites.
+	class PresetSaveFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			const std::string name = SafeName(Arg(p, 1));
+			const auto        dir = PresetFolder(Arg(p, 0));
+			std::error_code   ec;
+			std::filesystem::create_directories(dir, ec);
+			std::ofstream f(dir / (name + ".txt"), std::ios::trunc | std::ios::binary);
+			if (!f) { RetString(p, ""); return; }
+			f << Arg(p, 2) << '\n';
+			RetString(p, name);
+		}
+	};
+	// PresetRead(folder, file) -> file content ("" if missing)
+	class PresetReadFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override { RetString(p, ReadAll(PresetFolder(Arg(p, 0)) / (StemOf(Arg(p, 1)) + ".txt"))); }
+	};
+	// PresetDelete(folder, file) -> name removed ("" if none)
+	class PresetDeleteFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			const std::string name = StemOf(Arg(p, 1));
+			std::error_code   ec;
+			RetString(p, std::filesystem::remove(PresetFolder(Arg(p, 0)) / (name + ".txt"), ec) ? name : std::string());
+		}
+	};
+	// CfxPresetSave(name) -> saved name ("" if no character effects are on)
+	class CfxPresetSaveFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			if (g_applied.empty()) { RetString(p, ""); return; }
+			const std::string name = SafeName(Arg(p, 0));
+			const auto        dir = PresetFolder("CharacterFX");
+			std::error_code   ec;
+			std::filesystem::create_directories(dir, ec);
+			std::ofstream f(dir / (name + ".txt"), std::ios::trunc);
+			for (auto& s : g_applied) f << s << '\n';
+			RetString(p, f ? name : std::string());
+		}
+	};
+	// CfxPresetLoad(file, targetName) -> name ("" if missing). Replaces the character's current effects.
+	class CfxPresetLoadFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			const std::string name = StemOf(Arg(p, 0));
+			std::ifstream     f(PresetFolder("CharacterFX") / (name + ".txt"));
+			if (!f) { RetString(p, ""); return; }
+			const std::string t = Arg(p, 1);
+			SKSE::GetTaskInterface()->AddTask([t] {
+				if (auto* ref = FindTarget(t))
+					if (auto* pl = RE::ProcessLists::GetSingleton()) pl->StopAllMagicEffects(*ref);
+			});
+			g_applied.clear();
+			std::string line;
+			while (std::getline(f, line)) {
+				while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+				if (line.empty()) continue;
+				if (ApplySpec(line, t)) Track(line);
+			}
+			RetString(p, name);
+		}
+	};
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.6c"); }
+		void Call(Params& p) override { RetString(p, "1.7"); }
 	};
 
 	template <class T>
@@ -325,6 +427,11 @@ namespace
 		Add<FavRemoveFileFn>(a_movie, &obj, "FavRemoveFile");
 		Add<SetGradeFn>(a_movie, &obj, "SetGrade");
 		Add<ResetGradeFn>(a_movie, &obj, "ResetGrade");
+		Add<PresetSaveFn>(a_movie, &obj, "PresetSave");
+		Add<PresetReadFn>(a_movie, &obj, "PresetRead");
+		Add<PresetDeleteFn>(a_movie, &obj, "PresetDelete");
+		Add<CfxPresetSaveFn>(a_movie, &obj, "CfxPresetSave");
+		Add<CfxPresetLoadFn>(a_movie, &obj, "CfxPresetLoad");
 		Add<VersionFn>(a_movie, &obj, "Version");
 		global.SetMember("SAMFx", obj);
 	}
@@ -367,12 +474,14 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.6c loaded");
+	SKSE::log::info("SAMFx 1.7 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
 			std::error_code ec;
 			std::filesystem::create_directories(kFavDir, ec);
+			std::filesystem::create_directories(PresetFolder("Screen"), ec);
+			std::filesystem::create_directories(PresetFolder("CharacterFX"), ec);
 		}
 	});
 	return true;
