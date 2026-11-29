@@ -55,12 +55,14 @@ namespace
 	{
 		std::string file;      // "enbeffect.fx"
 		std::string category;  // which category spelling ENB accepted ("" = null)
+		bool        nullCat;
 		std::string key;       // UI name, e.g. "Saturation Day"
 		Kind        kind;
 		float       original;
 	};
 	std::vector<Param> g_params;
 	bool               g_changed = false;
+	bool               g_discovered = false;
 
 	std::string Lower(std::string s)
 	{
@@ -96,14 +98,21 @@ namespace
 		return false;
 	}
 
-	bool GetFloat(const std::string& a_file, const std::string& a_cat, const std::string& a_key, float& a_out)
+	const char* kFiles[] = { "enbeffect.fx", "ENBEFFECT.FX", "enbseries\\enbeffect.fx", "enbeffect", nullptr };
+	int         g_diag = 0;  // how many keys get a full diagnostic dump
+
+	bool GetFloat(const char* a_file, const std::string& a_cat, bool a_nullCat, const std::string& a_key, float& a_out)
 	{
 		ENBParameter p{};
-		std::string  f = a_file, c = a_cat, k = a_key;
-		if (!g_get(f.data(), c.empty() ? nullptr : c.data(), k.data(), &p)) return false;
-		if (p.Type != ENBParam_FLOAT || p.Size < 4) return false;
-		std::memcpy(&a_out, p.Data, 4);
-		return true;
+		std::string  f = a_file ? a_file : "", c = a_cat, k = a_key;
+		BOOL r = g_get(a_file ? f.data() : nullptr, a_nullCat ? nullptr : c.data(), k.data(), &p);
+		if (g_diag > 0)
+			SKSE::log::info("ENB diag: file '{}' cat {} key '{}' -> ok {} type {} size {}",
+				a_file ? a_file : "(null)", a_nullCat ? std::string("(null)") : "'" + c + "'", a_key, r ? 1 : 0,
+				static_cast<unsigned long>(p.Type), p.Size);
+		if (!r || p.Size < 4) return false;
+		if (p.Type == ENBParam_FLOAT) { std::memcpy(&a_out, p.Data, 4); return true; }
+		return false;
 	}
 	bool SetFloat(const Param& a_p, float a_v)
 	{
@@ -119,6 +128,7 @@ namespace
 	void Discover()
 	{
 		g_params.clear();
+		g_diag = 3;
 		std::ifstream in("enbseries\\enbeffect.fx.ini");
 		if (!in) {
 			SKSE::log::warn("ENB: enbseries\\enbeffect.fx.ini not found");
@@ -136,6 +146,7 @@ namespace
 			auto eq = line.find('=');
 			if (eq == std::string::npos) continue;
 			std::string key = Trim(line.substr(0, eq));
+			if (g_diag > 0) SKSE::log::info("ENB diag: ini [{}] line '{}'", section, line);
 			std::string lk = Lower(key);
 			Kind        kind;
 			if (lk.find("desat") != std::string::npos) continue;  // inverted meaning, leave alone
@@ -146,15 +157,20 @@ namespace
 			// ENB's docs are thin on how shader parameters are addressed, so try the likely spellings
 			float v = 0.0f;
 			bool  ok = false;
-			for (const std::string& cat : { std::string(), section, std::string("ENBEFFECT.FX") }) {
-				if (GetFloat("enbeffect.fx", cat, key, v)) {
-					g_params.push_back({ "enbeffect.fx", cat, key, kind, v });
-					SKSE::log::info("ENB: [{}] {} = {:.3f} (category '{}')", section, key, v, cat);
-					ok = true;
-					++found;
-					break;
+			for (const char* file : kFiles) {
+				for (int ci = 0; ci < 4 && !ok; ++ci) {
+					std::string cat = ci == 2 ? section : ci == 3 ? std::string("ENBEFFECT.FX") : std::string();
+					bool        nullCat = ci == 0;
+					if (GetFloat(file, cat, nullCat, key, v)) {
+						g_params.push_back({ file ? file : "", cat, nullCat, key, kind, v });
+						SKSE::log::info("ENB: [{}] {} = {:.3f} (file '{}', category '{}')", section, key, v, file ? file : "(null)", nullCat ? "(null)" : cat);
+						ok = true;
+						++found;
+					}
 				}
+				if (ok) break;
 			}
+			if (g_diag > 0) --g_diag;
 			if (!ok) ++rejected;
 		}
 		SKSE::log::info("ENB: {} colour parameters usable, {} not readable", found, rejected);
@@ -173,7 +189,7 @@ namespace Enb
 	bool Apply(float a_saturation, float a_brightness, float a_contrast)
 	{
 		if (!Load()) return false;
-		if (!g_changed) Discover();  // fresh originals each time a grade starts
+		if (!g_changed && !g_discovered) { Discover(); g_discovered = true; }  // fresh originals each time a grade starts
 		if (g_params.empty()) return false;
 		int ok = 0;
 		for (auto& p : g_params) {
@@ -187,6 +203,7 @@ namespace Enb
 
 	void Restore()
 	{
+		g_discovered = false;
 		if (!g_changed || !Load()) return;
 		for (auto& p : g_params) SetFloat(p, p.original);
 		g_changed = false;
