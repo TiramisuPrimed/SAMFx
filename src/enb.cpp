@@ -226,24 +226,30 @@ namespace
 	const char* kFocusDepth = "|- Manual Focus Depth";
 	const char* kMaxSize = "|- Bokeh - Shape Max Size";
 	const char* kFarCurve = "|- DOF - Far Blur Curve";
+	const char* kAfX = "|- Autofocus Sample CenterX";
+	const char* kAfY = "|- Autofocus Sample CenterY";
+	const char* kAfR = "|- Autofocus Sample Radius";
 	struct RawSet
 	{
 		std::string  key;
 		ENBParameter val;
+		std::string  cat = kDofCat;  // shader category, or an enbseries.ini section
 	};
+	const char* kEffectCat = "EFFECT";
+	const char* kEnableDof = "EnableDepthOfField";
 	std::vector<RawSet> g_dofOrig;       // preset values to put back
 	std::vector<RawSet> g_dofPending;    // waiting for the frame callback
 	bool                g_dofChanged = false;
 
-	bool GetRaw(const char* a_key, ENBParameter& a_out)
+	bool GetRaw(const char* a_key, ENBParameter& a_out, const char* a_cat = nullptr)
 	{
-		std::string c = kDofCat, k = a_key;
+		std::string c = a_cat ? a_cat : kDofCat, k = a_key;
 		a_out = {};
 		return g_get(nullptr, c.data(), k.data(), &a_out) != FALSE;
 	}
 	bool SetRaw(const RawSet& a_s)
 	{
-		std::string  c = kDofCat, k = a_s.key;
+		std::string  c = a_s.cat, k = a_s.key;
 		ENBParameter v = a_s.val;
 		return g_set(nullptr, c.data(), k.data(), &v) != FALSE;
 	}
@@ -276,7 +282,9 @@ namespace
 			int ok = 0;
 			for (auto& s : g_dofPending)
 				if (SetRaw(s)) ++ok;
-			SKSE::log::info("ENB: depth of field set {}/{} parameters", ok, g_dofPending.size());
+			static int lastDof = -1;
+			if (ok != lastDof) SKSE::log::info("ENB: depth of field set {}/{} parameters", ok, g_dofPending.size());
+			lastDof = ok;
 			g_dofPending.clear();
 		}
 		if (!g_pending) return;
@@ -310,27 +318,44 @@ namespace Enb
 		return true;
 	}
 
-	bool ApplyDof(float a_strength, float a_distance, float a_range)
+	bool ApplyDof(float a_strength, float a_distance, float a_range, float a_fx, float a_fy)
 	{
 		if (!Load()) return false;
 		std::lock_guard l(g_lock);
 		if (!g_dofChanged) {  // remember the preset's own values first
 			g_dofOrig.clear();
-			for (const char* k : { kFocusType, kFocusDepth, kMaxSize, kFarCurve }) {
+			for (const char* k : { kFocusType, kFocusDepth, kMaxSize, kFarCurve, kAfX, kAfY, kAfR }) {
 				ENBParameter p;
 				if (GetRaw(k, p)) g_dofOrig.push_back({ k, p });
 				else SKSE::log::warn("ENB: depth of field parameter not found: {}", k);
 			}
 			if (g_dofOrig.empty()) return false;
+			ENBParameter en;  // ENB's own "EnableDepthOfField" switch in enbseries.ini
+			if (GetRaw(kEnableDof, en, kEffectCat)) {
+				g_dofOrig.push_back({ kEnableDof, en, kEffectCat });
+				SKSE::log::info("ENB: EnableDepthOfField is {}", (en.Data[0] != 0) ? "on" : "off");
+			} else SKSE::log::warn("ENB: EnableDepthOfField not readable");
+			for (auto& o : g_dofOrig) SKSE::log::info("ENB: preset {} = {:.3f} (type {})", o.key, AsFloat(o.val), static_cast<unsigned long>(o.val.Type));
 		}
 		g_dofPending.clear();
 		for (auto& o : g_dofOrig) {
+			if (o.key == kEnableDof) {
+				ENBParameter on = o.val;
+				std::memset(on.Data, 0, sizeof(on.Data));
+				on.Data[0] = 1;
+				g_dofPending.push_back({ o.key, on, o.cat });
+				continue;
+			}
 			float v = AsFloat(o.val);
-			if (o.key == kFocusType) v = 3.0f;                                            // manual focus
+			const bool af = a_fx >= 0.0f && a_fy >= 0.0f;  // autofocus on the character's head
+			if (o.key == kFocusType) v = af ? 1.0f : 3.0f;
+			else if (o.key == kAfX) { if (af) v = a_fx; }
+			else if (o.key == kAfY) { if (af) v = a_fy; }
+			else if (o.key == kAfR) { if (af) v = 0.02f; }
 			else if (o.key == kFocusDepth) v = std::clamp(a_distance / 10000.0f, 0.001f, 1.0f);
 			else if (o.key == kMaxSize) v = v * (a_strength / 0.6f);                     // 60 = preset's own blur
 			else if (o.key == kFarCurve) v = v * std::clamp(600.0f / (std::max)(a_range, 50.0f), 0.25f, 4.0f);
-			g_dofPending.push_back({ o.key, Like(o.val, v) });
+			g_dofPending.push_back({ o.key, Like(o.val, v), o.cat });
 		}
 		g_dofChanged = true;
 		return true;
