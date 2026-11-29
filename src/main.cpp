@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "enb.h"
+#include "photo.h"
 
 namespace
 {
@@ -397,10 +398,20 @@ namespace
 			RetString(p, name);
 		}
 	};
+	// TakePhoto(crop) -> file name of the photo about to be saved ("" if unavailable)
+	class TakePhotoFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			const bool crop = p.argCount > 0 && p.args[0].IsBool() && p.args[0].GetBool();
+			RetString(p, Photo::Take(crop));
+		}
+	};
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.7"); }
+		void Call(Params& p) override { RetString(p, "1.8"); }
 	};
 
 	template <class T>
@@ -432,6 +443,7 @@ namespace
 		Add<PresetDeleteFn>(a_movie, &obj, "PresetDelete");
 		Add<CfxPresetSaveFn>(a_movie, &obj, "CfxPresetSave");
 		Add<CfxPresetLoadFn>(a_movie, &obj, "CfxPresetLoad");
+		Add<TakePhotoFn>(a_movie, &obj, "TakePhoto");
 		Add<VersionFn>(a_movie, &obj, "Version");
 		global.SetMember("SAMFx", obj);
 	}
@@ -474,10 +486,11 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.7 loaded");
+	SKSE::log::info("SAMFx 1.8 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
+			Photo::Install();
 			std::error_code ec;
 			std::filesystem::create_directories(kFavDir, ec);
 			std::filesystem::create_directories(PresetFolder("Screen"), ec);
