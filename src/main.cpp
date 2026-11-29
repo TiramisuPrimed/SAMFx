@@ -127,29 +127,53 @@ namespace
 		else if (h < 4) { g = x; b = 1; } else if (h < 5) { r = x; b = 1; } else { r = 1; b = x; }
 	}
 
+	// The image space pointers sit in different places depending on the CommonLib build:
+	// directly on the manager, or inside GetRuntimeData(). Pick whichever exists at compile time.
+	template <class M>
+	decltype(auto) ISMData(M* a_ism)
+	{
+		if constexpr (requires { a_ism->GetRuntimeData().currentBaseData; a_ism->GetRuntimeData().overrideBaseData; })
+			return (a_ism->GetRuntimeData());
+		else
+			return (*a_ism);
+	}
+
+	template <class M>
+	void ApplyGradeT(M* a_ism)
+	{
+		if constexpr (!requires { ISMData(a_ism).currentBaseData; ISMData(a_ism).overrideBaseData; }) {
+			static bool warned = false;
+			if (!warned) { SKSE::log::warn("Colour grading: image space data not available in this CommonLib build"); warned = true; }
+			return;
+		} else {
+			auto& d = ISMData(a_ism);
+			if (!g_grade.on) {
+				if (d.overrideBaseData == &g_gradeData) d.overrideBaseData = nullptr;
+				return;
+			}
+			// start from the scene's own image space (weather / cell), then change it relative to that
+			if (d.currentBaseData && d.currentBaseData != &g_gradeData) g_sceneData = *d.currentBaseData;
+			g_gradeData = g_sceneData;
+			g_gradeData.cinematic.saturation = g_sceneData.cinematic.saturation * g_grade.saturation;
+			g_gradeData.cinematic.brightness = g_sceneData.cinematic.brightness * g_grade.brightness;
+			g_gradeData.cinematic.contrast = g_sceneData.cinematic.contrast * g_grade.contrast;
+			if (g_grade.tint > 0.0f) {
+				float r, g, b;
+				HueToRGB(g_grade.hue, r, g, b);
+				g_gradeData.tint.amount = g_grade.tint;
+				g_gradeData.tint.color.red = r;
+				g_gradeData.tint.color.green = g;
+				g_gradeData.tint.color.blue = b;
+			}
+			d.overrideBaseData = &g_gradeData;
+			SKSE::log::info("Colour grading applied (sat {:.2f} bri {:.2f} con {:.2f} tint {:.2f})",
+				g_grade.saturation, g_grade.brightness, g_grade.contrast, g_grade.tint);
+		}
+	}
+
 	void ApplyGrade()
 	{
-		auto* ism = RE::ImageSpaceManager::GetSingleton();
-		if (!ism) return;
-		if (!g_grade.on) {
-			if (ism->overrideBaseData == &g_gradeData) ism->overrideBaseData = nullptr;
-			return;
-		}
-		// start from the scene's own image space (weather / cell), then change it relative to that
-		if (ism->currentBaseData && ism->currentBaseData != &g_gradeData) g_sceneData = *ism->currentBaseData;
-		g_gradeData = g_sceneData;
-		g_gradeData.cinematic.saturation = g_sceneData.cinematic.saturation * g_grade.saturation;
-		g_gradeData.cinematic.brightness = g_sceneData.cinematic.brightness * g_grade.brightness;
-		g_gradeData.cinematic.contrast = g_sceneData.cinematic.contrast * g_grade.contrast;
-		if (g_grade.tint > 0.0f) {
-			float r, g, b;
-			HueToRGB(g_grade.hue, r, g, b);
-			g_gradeData.tint.amount = g_grade.tint;
-			g_gradeData.tint.color.red = r;
-			g_gradeData.tint.color.green = g;
-			g_gradeData.tint.color.blue = b;
-		}
-		ism->overrideBaseData = &g_gradeData;
+		if (auto* ism = RE::ImageSpaceManager::GetSingleton()) ApplyGradeT(ism);
 	}
 
 	// ---------- Flash helpers ----------
