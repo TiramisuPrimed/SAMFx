@@ -292,7 +292,7 @@ namespace
 		const float        off = ref.GetDistance(body);
 		if (off > 30.0f) {
 			SKSE::log::info("Camera fix: body is {:.0f} units away from the player position - moving the position", off);
-			pc->SetPosition(body);
+			pc->SetPosition(body, true);  // Actor version: also moves the character controller
 		} else if (!a_force) {
 			return false;
 		}
