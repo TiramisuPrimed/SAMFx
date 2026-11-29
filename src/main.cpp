@@ -6,8 +6,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <unordered_map>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -23,6 +26,15 @@ namespace
 
 	std::vector<Entry> g_shaders;  // EFSH
 	std::vector<Entry> g_vfx;      // RFCT
+	std::vector<Entry> g_art;      // ARTO
+	std::unordered_map<RE::FormID, std::string> g_edid;  // editor ids of the above
+	bool IsBaseFile(const char* a_name)
+	{
+		static const char* names[] = { "Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm" };
+		for (auto* n : names)
+			if (_stricmp(a_name, n) == 0) return true;
+		return false;
+	}
 	std::once_flag     g_scanned;
 
 	std::string Lower(std::string s)
@@ -69,7 +81,7 @@ namespace
 			if (!f.read(gtype, 4) || !ReadT(f, gsize) || !f.read(label, 4) || !ReadT(f, gkind)) return;
 			if (std::string(gtype, 4) != "GRUP" || gsize < 24) return;
 			const std::string lab(label, 4);
-			const bool        want = gkind == 0 && (lab == "EFSH" || lab == "RFCT");
+			const bool        want = gkind == 0 && (lab == "EFSH" || lab == "RFCT" || lab == "ARTO");
 			if (want) {
 				f.seekg(gpos + 24);
 				const std::int64_t gend = gpos + gsize;
@@ -95,7 +107,8 @@ namespace
 					const RE::FormID raw = a_file->IsLight() ? (formID & 0xFFF) : (formID & 0xFFFFFF);
 					const RE::FormID rt = dh->LookupFormID(raw, a_file->fileName);
 					if (!rt) continue;
-					(lab == "EFSH" ? g_shaders : g_vfx).push_back({ edid, rt });
+					g_edid[rt] = edid;
+					(lab == "EFSH" ? g_shaders : lab == "RFCT" ? g_vfx : g_art).push_back({ edid, rt });
 				}
 			}
 			f.seekg(gpos + gsize);
@@ -108,16 +121,17 @@ namespace
 			auto* dh = RE::TESDataHandler::GetSingleton();
 			if (!dh) return;
 			for (auto* file : dh->files) {
-				if (file && (file->compileIndex != 0xFF)) ScanFile(file);
+				if (file && (file->compileIndex != 0xFF) && IsBaseFile(file->fileName)) ScanFile(file);
 			}
 			auto byName = [](const Entry& a, const Entry& b) { return Lower(a.edid) < Lower(b.edid); };
 			std::sort(g_shaders.begin(), g_shaders.end(), byName);
 			std::sort(g_vfx.begin(), g_vfx.end(), byName);
+			std::sort(g_art.begin(), g_art.end(), byName);
 			SKSE::log::info("SAMFx: {} effect shaders, {} visual effects", g_shaders.size(), g_vfx.size());
 		});
 	}
 
-	std::vector<Entry>& List(const std::string& a_kind) { return a_kind == "vfx" ? g_vfx : g_shaders; }
+	std::vector<Entry>& List(const std::string& a_kind) { return a_kind == "vfx" ? g_vfx : a_kind == "art" ? g_art : g_shaders; }
 
 	// ---------- target: the character SAM is on ----------
 	RE::TESObjectREFR* FindTarget(const std::string& a_name)
@@ -146,6 +160,79 @@ namespace
 		return player;
 	}
 
+	// ---------- favourites (saved next to SAMFx.log) ----------
+	std::string                                      g_lastSpec, g_lastName;
+	std::vector<std::pair<std::string, std::string>> g_favs;  // spec, display name
+	bool                                             g_favLoaded = false;
+
+	std::filesystem::path FavPath()
+	{
+		auto d = SKSE::log::log_directory();
+		return d ? (*d / "SAMFx_favorites.txt") : std::filesystem::path("SAMFx_favorites.txt");
+	}
+	void LoadFavs()
+	{
+		if (g_favLoaded) return;
+		g_favLoaded = true;
+		std::ifstream f(FavPath());
+		std::string   line;
+		while (std::getline(f, line)) {
+			auto t = line.find('\t');
+			if (t != std::string::npos) g_favs.emplace_back(line.substr(0, t), line.substr(t + 1));
+		}
+	}
+	void SaveFavs()
+	{
+		std::ofstream f(FavPath(), std::ios::trunc);
+		for (auto& [spec, name] : g_favs) f << spec << '\t' << name << '\n';
+	}
+	std::string SpecOf(RE::FormID a_id, char a_kind)
+	{
+		auto* f = RE::TESForm::LookupByID(a_id);
+		auto* file = f ? f->GetFile(0) : nullptr;
+		if (!file) return "";
+		char buf[32];
+		std::snprintf(buf, sizeof(buf), "%X", a_id & 0xFFFFFF);
+		return std::string(file->fileName) + "|" + buf + "|" + a_kind;
+	}
+
+	// "File.esm|1CEA7|m": m = magic effect (hit shader + hit art), s = shader, a = art object, v = visual effect
+	bool ApplySpec(const std::string& spec, const std::string& target)
+	{
+		const auto a = spec.find('|');
+		if (a == std::string::npos) return false;
+		const auto b = spec.find('|', a + 1);
+		if (b == std::string::npos) return false;
+		const std::string file = spec.substr(0, a);
+		const RE::FormID  local = static_cast<RE::FormID>(std::strtoul(spec.substr(a + 1, b - a - 1).c_str(), nullptr, 16));
+		const char        kind = b + 1 < spec.size() ? spec[b + 1] : 'm';
+		auto*             dh = RE::TESDataHandler::GetSingleton();
+		auto*             form = dh ? dh->LookupForm(local, file) : nullptr;
+		if (!form) return false;
+		const RE::FormID id = form->GetFormID();
+		SKSE::GetTaskInterface()->AddTask([id, kind, target] {
+			auto* ref = FindTarget(target);
+			auto* f = RE::TESForm::LookupByID(id);
+			if (!ref || !f) return;
+			if (kind == 'm') {
+				if (auto* m = f->As<RE::EffectSetting>()) {
+					if (m->data.effectShader) ref->ApplyEffectShader(m->data.effectShader, -1.0f);
+					if (m->data.hitEffectArt) ref->ApplyArtObject(m->data.hitEffectArt, -1.0f);
+				}
+			} else if (kind == 's') {
+				if (auto* sh = f->As<RE::TESEffectShader>()) ref->ApplyEffectShader(sh, -1.0f);
+			} else if (kind == 'a') {
+				if (auto* o = f->As<RE::BGSArtObject>()) ref->ApplyArtObject(o, -1.0f);
+			} else if (kind == 'v') {
+				if (auto* v = f->As<RE::BGSReferenceEffect>()) {
+					if (v->data.artObject) ref->ApplyArtObject(v->data.artObject, -1.0f);
+					if (v->data.effectShader) ref->ApplyEffectShader(v->data.effectShader, -1.0f);
+				}
+			}
+		});
+		return true;
+	}
+
 	std::string Arg(const RE::GFxFunctionHandler::Params& p, std::uint32_t i)
 	{
 		return (i < p.argCount && p.args[i].IsString()) ? std::string(p.args[i].GetString()) : std::string();
@@ -164,7 +251,9 @@ namespace
 		SKSE::GetTaskInterface()->AddTask([a_kind, a_id, a_target] {
 			auto* ref = FindTarget(a_target);
 			if (!ref) return;
-			if (a_kind == "vfx") {
+			if (a_kind == "art") {
+				if (auto* a = RE::TESForm::LookupByID<RE::BGSArtObject>(a_id)) ref->ApplyArtObject(a, -1.0f);
+			} else if (a_kind == "vfx") {
 				if (auto* v = RE::TESForm::LookupByID<RE::BGSReferenceEffect>(a_id)) {
 					if (v->data.artObject) ref->ApplyArtObject(v->data.artObject, -1.0f);
 					if (v->data.effectShader) ref->ApplyEffectShader(v->data.effectShader, -1.0f);
@@ -235,6 +324,8 @@ namespace
 			if (i < 0 || i >= l.size()) { RetString(p, ""); return; }
 			const auto& e = l[static_cast<std::size_t>(i)];
 			ApplyEntry(kind, e.id, Arg(p, 2));
+			g_lastSpec = SpecOf(e.id, kind == "vfx" ? 'v' : kind == "art" ? 'a' : 's');
+			g_lastName = e.edid;
 			RetString(p, e.edid);
 		}
 	};
@@ -252,11 +343,138 @@ namespace
 			if (p.retVal) p.retVal->SetBoolean(true);
 		}
 	};
+	// ApplyForm(spec, targetName, displayName) -> "ok" or ""
+	class ApplyFormFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			const std::string spec = Arg(p, 0);
+			if (!ApplySpec(spec, Arg(p, 1))) { RetString(p, ""); return; }
+			g_lastSpec = spec;
+			g_lastName = Arg(p, 2).empty() ? spec : Arg(p, 2);
+			RetString(p, "ok");
+		}
+	};
+	// FavAdd() -> name of the effect added to favourites ("" if nothing applied yet, "=" + name if already there)
+	class FavAddFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			LoadFavs();
+			if (g_lastSpec.empty()) { RetString(p, ""); return; }
+			for (auto& f : g_favs)
+				if (f.first == g_lastSpec) { RetString(p, "=" + g_lastName); return; }
+			g_favs.emplace_back(g_lastSpec, g_lastName);
+			SaveFavs();
+			RetString(p, g_lastName);
+		}
+	};
+	class FavCountFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			LoadFavs();
+			if (p.retVal) p.retVal->SetNumber(static_cast<double>(g_favs.size()));
+		}
+	};
+	// FavApply(index, targetName) -> name
+	class FavApplyFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			LoadFavs();
+			const double i = Num(p, 0);
+			if (i < 0 || i >= g_favs.size()) { RetString(p, ""); return; }
+			auto& f = g_favs[static_cast<std::size_t>(i)];
+			ApplySpec(f.first, Arg(p, 1));
+			g_lastSpec = f.first;
+			g_lastName = f.second;
+			RetString(p, f.second);
+		}
+	};
+	// FavNames() -> array of favourite names (for a list menu)
+	class FavNamesFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			LoadFavs();
+			if (!p.movie || !p.retVal) return;
+			p.movie->CreateArray(p.retVal);
+			for (auto& f : g_favs) {
+				RE::GFxValue v;
+				p.movie->CreateString(&v, f.second.c_str());
+				p.retVal->PushBack(v);
+			}
+		}
+	};
+	// FavRemove(index) -> name removed
+	class FavRemoveFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			LoadFavs();
+			const double i = Num(p, 0);
+			if (i < 0 || i >= g_favs.size()) { RetString(p, ""); return; }
+			const std::string name = g_favs[static_cast<std::size_t>(i)].second;
+			g_favs.erase(g_favs.begin() + static_cast<std::ptrdiff_t>(i));
+			SaveFavs();
+			RetString(p, name);
+		}
+	};
+
+	// Writes SAMFx_effects.txt (next to SAMFx.log): every base game / DLC magic effect that has a visual on the target
+	void DumpEffects()
+	{
+		ScanAll();
+		auto dir = SKSE::log::log_directory();
+		auto* dh = RE::TESDataHandler::GetSingleton();
+		if (!dir || !dh) return;
+		auto  path = *dir / "SAMFx_effects.txt";
+		std::FILE* out = nullptr;
+		if (_wfopen_s(&out, path.c_str(), L"w") != 0 || !out) return;
+		auto ed = [](RE::TESForm* f) -> std::string {
+			if (!f) return "-";
+			auto it = g_edid.find(f->GetFormID());
+			return it != g_edid.end() ? it->second : "?";
+		};
+		std::fprintf(out, "MGEF|file|localid|name|skill|archetype|shader|hitart\n");
+		int n = 0;
+		for (auto* m : dh->GetFormArray<RE::EffectSetting>()) {
+			if (!m) continue;
+			auto* file = m->GetFile(0);
+			if (!file || !IsBaseFile(file->fileName)) continue;
+			if (!m->data.effectShader && !m->data.hitEffectArt) continue;
+			const char* name = m->GetFullName();
+			std::fprintf(out, "MGEF|%s|%X|%s|%d|%d|%s|%s\n", file->fileName, (m->GetFormID() & 0xFFFFFF), name ? name : "",
+				static_cast<int>(m->data.associatedSkill), static_cast<int>(m->data.archetype),
+				ed(m->data.effectShader).c_str(), ed(m->data.hitEffectArt).c_str());
+			++n;
+		}
+		auto dumpList = [&](const char* tag, std::vector<Entry>& l) {
+			for (auto& e : l) {
+				auto* f = RE::TESForm::LookupByID(e.id);
+				auto* file = f ? f->GetFile(0) : nullptr;
+				std::fprintf(out, "%s|%s|%X|%s\n", tag, file ? file->fileName : "?", f ? (f->GetFormID() & 0xFFFFFF) : 0u, e.edid.c_str());
+			}
+		};
+		dumpList("EFSH", g_shaders);
+		dumpList("ARTO", g_art);
+		dumpList("RFCT", g_vfx);
+		std::fclose(out);
+		SKSE::log::info("SAMFx: wrote {} magic effects to SAMFx_effects.txt", n);
+	}
+
 	// Version() -> plugin version string (lets the menu check the plugin is installed)
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.2"); }
+		void Call(Params& p) override { RetString(p, "1.3"); }
 	};
 
 	template <class T>
@@ -280,6 +498,12 @@ namespace
 		Add<ApplyFn>(a_view, a_root, "Apply");
 		Add<ClearFn>(a_view, a_root, "Clear");
 		Add<VersionFn>(a_view, a_root, "Version");
+		Add<ApplyFormFn>(a_view, a_root, "ApplyForm");
+		Add<FavAddFn>(a_view, a_root, "FavAdd");
+		Add<FavCountFn>(a_view, a_root, "FavCount");
+		Add<FavApplyFn>(a_view, a_root, "FavApply");
+		Add<FavRemoveFn>(a_view, a_root, "FavRemove");
+		Add<FavNamesFn>(a_view, a_root, "FavNames");
 		return true;
 	}
 }
@@ -341,7 +565,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.2 loaded");
+	SKSE::log::info("SAMFx 1.3 loaded");
 	auto* sf = SKSE::GetScaleformInterface();
 	if (!sf) {
 		SKSE::log::error("SAMFx: no Scaleform interface");
@@ -355,6 +579,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 				ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
 				SKSE::log::info("SAMFx: watching for Screen Archer Menu");
 			}
+			DumpEffects();
 		}
 	});
 	return true;
