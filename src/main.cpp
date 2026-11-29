@@ -396,6 +396,22 @@ namespace
 			RetString(p, f.second);
 		}
 	};
+	// Names(kind) -> array of all editor ids of that kind (for a list menu)
+	class NamesFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			ScanAll();
+			if (!p.movie || !p.retVal) return;
+			p.movie->CreateArray(p.retVal);
+			for (auto& e : List(Arg(p, 0))) {
+				RE::GFxValue v;
+				p.movie->CreateString(&v, e.edid.c_str());
+				p.retVal->PushBack(v);
+			}
+		}
+	};
 	// FavNames() -> array of favourite names (for a list menu)
 	class FavNamesFn : public RE::GFxFunctionHandler
 	{
@@ -504,6 +520,7 @@ namespace
 		Add<FavApplyFn>(a_view, a_root, "FavApply");
 		Add<FavRemoveFn>(a_view, a_root, "FavRemove");
 		Add<FavNamesFn>(a_view, a_root, "FavNames");
+		Add<NamesFn>(a_view, a_root, "Names");
 		return true;
 	}
 }
