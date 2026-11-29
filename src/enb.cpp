@@ -16,6 +16,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -45,6 +46,9 @@ namespace
 	using GetSDKVersionFn = long (*)();
 	using GetParamFn = BOOL (*)(char*, char*, char*, ENBParameter*);
 	using SetParamFn = BOOL (*)(char*, char*, char*, ENBParameter*);
+	enum ENBCallbackType : unsigned long { ENBCallback_EndFrame = 1, ENBCallback_BeginFrame = 2 };
+	using CallbackFn = void(WINAPI*)(ENBCallbackType);
+	using SetCallbackFn = void (*)(CallbackFn);
 
 	GetParamFn g_get = nullptr;
 	SetParamFn g_set = nullptr;
@@ -77,6 +81,10 @@ namespace
 		return s.substr(i);
 	}
 
+	void WINAPI OnEnbFrame(ENBCallbackType a_type);
+	void        SwapParams(std::vector<Param>&& a_list);
+	bool        HasPending();
+
 	bool Load()
 	{
 		if (g_tried) return g_get && g_set;
@@ -87,9 +95,11 @@ namespace
 			auto ver = reinterpret_cast<GetSDKVersionFn>(GetProcAddress(m, "ENBGetSDKVersion"));
 			auto get = reinterpret_cast<GetParamFn>(GetProcAddress(m, "ENBGetParameter"));
 			auto set = reinterpret_cast<SetParamFn>(GetProcAddress(m, "ENBSetParameter"));
-			if (ver && get && set) {
+			auto cb = reinterpret_cast<SetCallbackFn>(GetProcAddress(m, "ENBSetCallbackFunction"));
+			if (ver && get && set && cb) {
 				g_get = get;
 				g_set = set;
+				cb(&OnEnbFrame);  // ENB only accepts parameter changes from inside its own frame callback
 				SKSE::log::info("ENB found in {} (SDK {})", dll, ver());
 				return true;
 			}
@@ -98,7 +108,7 @@ namespace
 		return false;
 	}
 
-	const char* kFiles[] = { "enbeffect.fx", "ENBEFFECT.FX", "enbseries\\enbeffect.fx", "enbeffect", nullptr };
+	const char* kFiles[] = { nullptr, "enbeffect.fx" };  // file null + category [ENBEFFECT.FX] is what ENB accepts
 	int         g_diag = 0;  // how many keys get a full diagnostic dump
 
 	bool GetFloat(const char* a_file, const std::string& a_cat, bool a_nullCat, const std::string& a_key, float& a_out)
@@ -127,8 +137,8 @@ namespace
 	// Reads enbseries\enbeffect.fx.ini and asks ENB for every saturation / contrast / brightness key in it.
 	void Discover()
 	{
-		g_params.clear();
-		g_diag = 3;
+		std::vector<Param> list;
+		g_diag = 0;
 		std::ifstream in("enbseries\\enbeffect.fx.ini");
 		if (!in) {
 			SKSE::log::warn("ENB: enbseries\\enbeffect.fx.ini not found");
@@ -159,10 +169,10 @@ namespace
 			bool  ok = false;
 			for (const char* file : kFiles) {
 				for (int ci = 0; ci < 4 && !ok; ++ci) {
-					std::string cat = ci == 2 ? section : ci == 3 ? std::string("ENBEFFECT.FX") : std::string();
-					bool        nullCat = ci == 0;
+					std::string cat = ci == 0 ? section : ci == 1 ? std::string("ENBEFFECT.FX") : std::string();
+					bool        nullCat = ci == 3;
 					if (GetFloat(file, cat, nullCat, key, v)) {
-						g_params.push_back({ file ? file : "", cat, nullCat, key, kind, v });
+						list.push_back({ file ? file : "", cat, nullCat, key, kind, v });
 						SKSE::log::info("ENB: [{}] {} = {:.3f} (file '{}', category '{}')", section, key, v, file ? file : "(null)", nullCat ? "(null)" : cat);
 						ok = true;
 						++found;
@@ -174,6 +184,7 @@ namespace
 			if (!ok) ++rejected;
 		}
 		SKSE::log::info("ENB: {} colour parameters usable, {} not readable", found, rejected);
+		SwapParams(std::move(list));
 	}
 
 	float Scaled(const Param& a_p, float a_factor)
@@ -184,28 +195,73 @@ namespace
 	}
 }
 
+namespace
+{
+	// values waiting for ENB's next frame callback
+	std::mutex         g_lock;
+	bool               g_pending = false;
+	std::vector<float> g_pendingValues;
+
+	void SwapParams(std::vector<Param>&& a_list)
+	{
+		std::lock_guard l(g_lock);
+		g_params = std::move(a_list);
+	}
+	bool HasPending()
+	{
+		std::lock_guard l(g_lock);
+		return g_pending;
+	}
+
+	void Queue(std::vector<float> a_values)
+	{
+		std::lock_guard l(g_lock);
+		g_pendingValues = std::move(a_values);
+		g_pending = true;
+	}
+
+	void WINAPI OnEnbFrame(ENBCallbackType a_type)
+	{
+		if (a_type != ENBCallback_BeginFrame) return;
+		std::lock_guard l(g_lock);
+		if (!g_pending) return;
+		std::vector<float> values = std::move(g_pendingValues);
+		g_pending = false;
+		int ok = 0;
+		for (std::size_t i = 0; i < values.size() && i < g_params.size(); ++i)
+			if (SetFloat(g_params[i], values[i])) ++ok;
+		static int lastOk = -1;
+		if (ok != lastOk) SKSE::log::info("ENB: frame callback set {}/{} parameters", ok, values.size());
+		lastOk = ok;
+	}
+}
+
 namespace Enb
 {
 	bool Apply(float a_saturation, float a_brightness, float a_contrast)
 	{
 		if (!Load()) return false;
-		if (!g_changed && !g_discovered) { Discover(); g_discovered = true; }  // fresh originals each time a grade starts
+		// fresh originals each time a grade starts (not while a restore is still waiting for ENB)
+		if (!g_changed && !g_discovered && !HasPending()) Discover();
+		g_discovered = true;
 		if (g_params.empty()) return false;
-		int ok = 0;
+		std::vector<float> values;
 		for (auto& p : g_params) {
 			float f = p.kind == Kind::Saturation ? a_saturation : p.kind == Kind::Contrast ? a_contrast : a_brightness;
-			if (SetFloat(p, Scaled(p, f))) ++ok;
+			values.push_back(Scaled(p, f));
 		}
+		Queue(std::move(values));
 		g_changed = true;
-		SKSE::log::info("ENB: grade set on {}/{} parameters", ok, g_params.size());
-		return ok > 0;
+		return true;
 	}
 
 	void Restore()
 	{
 		g_discovered = false;
 		if (!g_changed || !Load()) return;
-		for (auto& p : g_params) SetFloat(p, p.original);
+		std::vector<float> values;
+		for (auto& p : g_params) values.push_back(p.original);
+		Queue(std::move(values));
 		g_changed = false;
 		SKSE::log::info("ENB: preset colours restored");
 	}
