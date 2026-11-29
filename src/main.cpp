@@ -144,6 +144,24 @@ namespace
 		bool  on{ false };
 		float saturation{ 1.0f }, brightness{ 1.0f }, contrast{ 1.0f }, tint{ 0.0f }, hue{ 30.0f };
 	} g_grade;
+	struct Dof
+	{
+		bool  on{ false };
+		float strength{ 0.0f }, distance{ 300.0f }, range{ 600.0f };
+	} g_dof;
+	// writes our depth of field into the image space copy (only if this CommonLib build knows the fields)
+	template <class D>
+	void PutDof(D& a_d)
+	{
+		if constexpr (requires { a_d.depthOfField.strength; a_d.depthOfField.distance; a_d.depthOfField.range; }) {
+			a_d.depthOfField.strength = g_dof.strength;
+			a_d.depthOfField.distance = g_dof.distance;
+			a_d.depthOfField.range = g_dof.range;
+		} else {
+			static bool warned = false;
+			if (!warned) { SKSE::log::warn("Depth of field: fields not available in this CommonLib build"); warned = true; }
+		}
+	}
 	RE::ImageSpaceBaseData g_gradeData{};
 	RE::ImageSpaceBaseData g_sceneData{};
 
@@ -176,7 +194,7 @@ namespace
 			return;
 		} else {
 			auto& d = ISMData(a_ism);
-			if (!g_grade.on) {
+			if (!g_grade.on && !g_dof.on) {
 				if (d.overrideBaseData == &g_gradeData) d.overrideBaseData = nullptr;
 				return;
 			}
@@ -194,6 +212,7 @@ namespace
 				g_gradeData.tint.color.green = g;
 				g_gradeData.tint.color.blue = b;
 			}
+			if (g_dof.on) PutDof(g_gradeData);
 			d.overrideBaseData = &g_gradeData;
 			SKSE::log::info("Colour grading applied (sat {:.2f} bri {:.2f} con {:.2f} tint {:.2f})",
 				g_grade.saturation, g_grade.brightness, g_grade.contrast, g_grade.tint);
@@ -206,6 +225,8 @@ namespace
 		// ENB ignores the image space, so also scale the ENB preset's own colour parameters
 		if (g_grade.on) Enb::Apply(g_grade.saturation, g_grade.brightness, g_grade.contrast);
 		else Enb::Restore();
+		if (g_dof.on) Enb::ApplyDof(g_dof.strength, g_dof.distance, g_dof.range);
+		else Enb::RestoreDof();
 	}
 
 	// ---------- Flash helpers ----------
@@ -408,10 +429,34 @@ namespace
 			RetString(p, Photo::Take(crop));
 		}
 	};
+	// SetDof(strength 0..1, focus distance, range) in game units; ResetDof()
+	class SetDofFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			g_dof.on = true;
+			g_dof.strength = static_cast<float>(Num(p, 0, 0.0));
+			g_dof.distance = static_cast<float>(Num(p, 1, 300.0));
+			g_dof.range = static_cast<float>(Num(p, 2, 600.0));
+			SKSE::GetTaskInterface()->AddTask([] { ApplyGrade(); });
+			if (p.retVal) p.retVal->SetBoolean(true);
+		}
+	};
+	class ResetDofFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			g_dof = Dof{};
+			SKSE::GetTaskInterface()->AddTask([] { ApplyGrade(); });
+			if (p.retVal) p.retVal->SetBoolean(true);
+		}
+	};
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.8b"); }
+		void Call(Params& p) override { RetString(p, "1.9"); }
 	};
 
 	template <class T>
@@ -444,6 +489,8 @@ namespace
 		Add<CfxPresetSaveFn>(a_movie, &obj, "CfxPresetSave");
 		Add<CfxPresetLoadFn>(a_movie, &obj, "CfxPresetLoad");
 		Add<TakePhotoFn>(a_movie, &obj, "TakePhoto");
+		Add<SetDofFn>(a_movie, &obj, "SetDof");
+		Add<ResetDofFn>(a_movie, &obj, "ResetDof");
 		Add<VersionFn>(a_movie, &obj, "Version");
 		global.SetMember("SAMFx", obj);
 	}
@@ -486,7 +533,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.8b loaded");
+	SKSE::log::info("SAMFx 1.9 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
