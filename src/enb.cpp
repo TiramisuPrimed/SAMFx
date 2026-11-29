@@ -220,10 +220,65 @@ namespace
 		g_pending = true;
 	}
 
+	// ---- depth of field (Kitsuune "Advanced Depth of Field" style presets) ----
+	const char* kDofCat = "ENBDEPTHOFFIELD.FX";
+	const char* kFocusType = "|- Focus Type (1-Auto, 2-Mouse, 3-Manual)";
+	const char* kFocusDepth = "|- Manual Focus Depth";
+	const char* kMaxSize = "|- Bokeh - Shape Max Size";
+	const char* kFarCurve = "|- DOF - Far Blur Curve";
+	struct RawSet
+	{
+		std::string  key;
+		ENBParameter val;
+	};
+	std::vector<RawSet> g_dofOrig;       // preset values to put back
+	std::vector<RawSet> g_dofPending;    // waiting for the frame callback
+	bool                g_dofChanged = false;
+
+	bool GetRaw(const char* a_key, ENBParameter& a_out)
+	{
+		std::string c = kDofCat, k = a_key;
+		a_out = {};
+		return g_get(nullptr, c.data(), k.data(), &a_out) != FALSE;
+	}
+	bool SetRaw(const RawSet& a_s)
+	{
+		std::string  c = kDofCat, k = a_s.key;
+		ENBParameter v = a_s.val;
+		return g_set(nullptr, c.data(), k.data(), &v) != FALSE;
+	}
+	ENBParameter Like(const ENBParameter& a_orig, float a_v)  // same type as the preset's parameter
+	{
+		ENBParameter p = a_orig;
+		if (p.Type == ENBParam_INT || p.Type == ENBParam_HEX) {
+			int i = static_cast<int>(a_v + 0.5f);
+			std::memcpy(p.Data, &i, 4);
+		} else {
+			p.Type = ENBParam_FLOAT;
+			p.Size = 4;
+			std::memcpy(p.Data, &a_v, 4);
+		}
+		return p;
+	}
+	float AsFloat(const ENBParameter& a_p)
+	{
+		if (a_p.Type == ENBParam_INT || a_p.Type == ENBParam_HEX) { int i; std::memcpy(&i, a_p.Data, 4); return static_cast<float>(i); }
+		float f;
+		std::memcpy(&f, a_p.Data, 4);
+		return f;
+	}
+
 	void WINAPI OnEnbFrame(ENBCallbackType a_type)
 	{
 		if (a_type != ENBCallback_BeginFrame) return;
 		std::lock_guard l(g_lock);
+		if (!g_dofPending.empty()) {
+			int ok = 0;
+			for (auto& s : g_dofPending)
+				if (SetRaw(s)) ++ok;
+			SKSE::log::info("ENB: depth of field set {}/{} parameters", ok, g_dofPending.size());
+			g_dofPending.clear();
+		}
 		if (!g_pending) return;
 		std::vector<float> values = std::move(g_pendingValues);
 		g_pending = false;
@@ -253,6 +308,41 @@ namespace Enb
 		Queue(std::move(values));
 		g_changed = true;
 		return true;
+	}
+
+	bool ApplyDof(float a_strength, float a_distance, float a_range)
+	{
+		if (!Load()) return false;
+		std::lock_guard l(g_lock);
+		if (!g_dofChanged) {  // remember the preset's own values first
+			g_dofOrig.clear();
+			for (const char* k : { kFocusType, kFocusDepth, kMaxSize, kFarCurve }) {
+				ENBParameter p;
+				if (GetRaw(k, p)) g_dofOrig.push_back({ k, p });
+				else SKSE::log::warn("ENB: depth of field parameter not found: {}", k);
+			}
+			if (g_dofOrig.empty()) return false;
+		}
+		g_dofPending.clear();
+		for (auto& o : g_dofOrig) {
+			float v = AsFloat(o.val);
+			if (o.key == kFocusType) v = 3.0f;                                            // manual focus
+			else if (o.key == kFocusDepth) v = std::clamp(a_distance / 10000.0f, 0.001f, 1.0f);
+			else if (o.key == kMaxSize) v = v * (a_strength / 0.6f);                     // 60 = preset's own blur
+			else if (o.key == kFarCurve) v = v * std::clamp(600.0f / (std::max)(a_range, 50.0f), 0.25f, 4.0f);
+			g_dofPending.push_back({ o.key, Like(o.val, v) });
+		}
+		g_dofChanged = true;
+		return true;
+	}
+
+	void RestoreDof()
+	{
+		if (!g_dofChanged || !Load()) return;
+		std::lock_guard l(g_lock);
+		g_dofPending = g_dofOrig;
+		g_dofChanged = false;
+		SKSE::log::info("ENB: depth of field restored");
 	}
 
 	void Restore()
