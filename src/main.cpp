@@ -148,7 +148,53 @@ namespace
 	{
 		bool  on{ false };
 		float strength{ 0.0f }, distance{ 300.0f }, range{ 600.0f };
+		float focusX{ -1.0f }, focusY{ -1.0f };  // screen point to autofocus on (ENB); -1 = manual distance
 	} g_dof;
+
+	// ---------- focus on the character: camera -> head distance and the head's spot on screen ----------
+	template <class M>
+	RE::NiCamera* WorldCamera()
+	{
+		if constexpr (requires { M::WorldRootCamera(); }) return M::WorldRootCamera();
+		else return nullptr;
+	}
+	template <class C>
+	bool Project(C* a_cam, const RE::NiPoint3& a_p, float& a_x, float& a_y)
+	{
+		float z = 0.0f;
+		if constexpr (requires { a_cam->GetRuntimeData().worldToCam; a_cam->GetRuntimeData2().port; C::WorldPtToScreenPt3(a_cam->GetRuntimeData().worldToCam, a_cam->GetRuntimeData2().port, a_p, a_x, a_y, z, 1e-5f); })
+			return C::WorldPtToScreenPt3(a_cam->GetRuntimeData().worldToCam, a_cam->GetRuntimeData2().port, a_p, a_x, a_y, z, 1e-5f) && z > 0.0f;
+		else if constexpr (requires { a_cam->GetRuntimeData().worldToCam; a_cam->GetRuntimeData().port; C::WorldPtToScreenPt3(a_cam->GetRuntimeData().worldToCam, a_cam->GetRuntimeData().port, a_p, a_x, a_y, z, 1e-5f); })
+			return C::WorldPtToScreenPt3(a_cam->GetRuntimeData().worldToCam, a_cam->GetRuntimeData().port, a_p, a_x, a_y, z, 1e-5f) && z > 0.0f;
+		else if constexpr (requires { a_cam->worldToCam; a_cam->port; C::WorldPtToScreenPt3(a_cam->worldToCam, a_cam->port, a_p, a_x, a_y, z, 1e-5f); })
+			return C::WorldPtToScreenPt3(a_cam->worldToCam, a_cam->port, a_p, a_x, a_y, z, 1e-5f) && z > 0.0f;
+		else {
+			static bool warned = false;
+			if (!warned) { SKSE::log::warn("Focus: screen projection not available in this CommonLib build"); warned = true; }
+			return false;
+		}
+	}
+	// fills g_dof.distance (game units) and focusX/Y (0..1 from the top left); false if no character / camera
+	bool FocusOn(const std::string& a_name)
+	{
+		auto* ref = FindTarget(a_name);
+		auto* cam = WorldCamera<RE::Main>();
+		if (!ref || !cam) return false;
+		RE::NiPoint3 head = ref->GetPosition();
+		head.z += 110.0f * ref->GetScale();
+		if (auto* root = ref->Get3D())
+			if (auto* h = root->GetObjectByName(RE::BSFixedString("NPC Head [Head]"))) head = h->world.translate;
+		g_dof.distance = cam->world.translate.GetDistance(head);
+		float x = -1.0f, y = -1.0f;
+		if (Project(cam, head, x, y) && x >= 0.0f && x <= 1.0f && y >= 0.0f && y <= 1.0f) {
+			g_dof.focusX = x;
+			g_dof.focusY = 1.0f - y;  // the game counts from the bottom, ENB shaders from the top
+		} else {
+			g_dof.focusX = g_dof.focusY = -1.0f;
+		}
+		SKSE::log::info("Focus on {}: distance {:.0f}, screen {:.2f} / {:.2f}", a_name, g_dof.distance, g_dof.focusX, g_dof.focusY);
+		return true;
+	}
 	// writes our depth of field into the image space copy (only if this CommonLib build knows the fields)
 	template <class D>
 	void PutDof(D& a_d)
@@ -214,8 +260,8 @@ namespace
 			}
 			if (g_dof.on) PutDof(g_gradeData);
 			d.overrideBaseData = &g_gradeData;
-			SKSE::log::info("Colour grading applied (sat {:.2f} bri {:.2f} con {:.2f} tint {:.2f})",
-				g_grade.saturation, g_grade.brightness, g_grade.contrast, g_grade.tint);
+			static bool once = false;
+			if (!once) { once = true; SKSE::log::info("Image space override active (grading / depth of field)"); }
 		}
 	}
 
@@ -225,7 +271,7 @@ namespace
 		// ENB ignores the image space, so also scale the ENB preset's own colour parameters
 		if (g_grade.on) Enb::Apply(g_grade.saturation, g_grade.brightness, g_grade.contrast);
 		else Enb::Restore();
-		if (g_dof.on) Enb::ApplyDof(g_dof.strength, g_dof.distance, g_dof.range);
+		if (g_dof.on) Enb::ApplyDof(g_dof.strength, g_dof.distance, g_dof.range, g_dof.focusX, g_dof.focusY);
 		else Enb::RestoreDof();
 	}
 
@@ -439,7 +485,27 @@ namespace
 			g_dof.strength = static_cast<float>(Num(p, 0, 0.0));
 			g_dof.distance = static_cast<float>(Num(p, 1, 300.0));
 			g_dof.range = static_cast<float>(Num(p, 2, 600.0));
+			g_dof.focusX = g_dof.focusY = -1.0f;
 			SKSE::GetTaskInterface()->AddTask([] { ApplyGrade(); });
+			if (p.retVal) p.retVal->SetBoolean(true);
+		}
+	};
+	// FocusChar(targetName, strength 0..1, range): sharp on the character SAM is open on, wherever the camera is
+	class FocusCharFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			const std::string t = Arg(p, 0);
+			const float       str = static_cast<float>(Num(p, 1, 0.6));
+			const float       rng = static_cast<float>(Num(p, 2, 600.0));
+			SKSE::GetTaskInterface()->AddTask([t, str, rng] {
+				g_dof.on = true;
+				g_dof.strength = str;
+				g_dof.range = rng;
+				if (!FocusOn(t)) SKSE::log::warn("Focus: no character or camera found");
+				ApplyGrade();
+			});
 			if (p.retVal) p.retVal->SetBoolean(true);
 		}
 	};
@@ -456,7 +522,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.9"); }
+		void Call(Params& p) override { RetString(p, "1.9c"); }
 	};
 
 	template <class T>
@@ -491,6 +557,7 @@ namespace
 		Add<TakePhotoFn>(a_movie, &obj, "TakePhoto");
 		Add<SetDofFn>(a_movie, &obj, "SetDof");
 		Add<ResetDofFn>(a_movie, &obj, "ResetDof");
+		Add<FocusCharFn>(a_movie, &obj, "FocusChar");
 		Add<VersionFn>(a_movie, &obj, "Version");
 		global.SetMember("SAMFx", obj);
 	}
@@ -533,7 +600,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.9 loaded");
+	SKSE::log::info("SAMFx 1.9c loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
