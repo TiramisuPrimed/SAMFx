@@ -11,6 +11,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -186,6 +187,38 @@ namespace
 		std::ofstream f(FavPath(), std::ios::trunc);
 		for (auto& [spec, name] : g_favs) f << spec << '\t' << name << '\n';
 	}
+
+	// ---- favourites as files: Data\SAM\CharacterFX\<name>.txt containing the spec (listed by SAM's folder menu) ----
+	const std::filesystem::path kFavDir = "Data\\SAM\\CharacterFX";
+	std::string SafeName(std::string n)
+	{
+		for (auto& c : n)
+			if (std::strchr("\\/:*?\"<>|", c) || static_cast<unsigned char>(c) < 32) c = '_';
+		while (!n.empty() && (n.back() == ' ' || n.back() == '.')) n.pop_back();
+		return n.empty() ? std::string("Effect") : n;
+	}
+	std::string StemOf(std::string a)  // accepts "Name", "Name.txt", "Data\\SAM\\CharacterFX\\Name.txt"
+	{
+		auto p = a.find_last_of("\\/");
+		if (p != std::string::npos) a = a.substr(p + 1);
+		if (a.size() > 4 && Lower(a.substr(a.size() - 4)) == ".txt") a = a.substr(0, a.size() - 4);
+		return a;
+	}
+	void EnsureFavDir()
+	{
+		std::error_code ec;
+		std::filesystem::create_directories(kFavDir, ec);
+		// one-time move of favourites from the old list file
+		LoadFavs();
+		if (!g_favs.empty()) {
+			for (auto& [spec, name] : g_favs) {
+				std::ofstream f(kFavDir / (SafeName(name) + ".txt"), std::ios::trunc);
+				f << spec << '\n';
+			}
+			g_favs.clear();
+			std::filesystem::remove(FavPath(), ec);
+		}
+	}
 	std::string SpecOf(RE::FormID a_id, char a_kind)
 	{
 		auto* f = RE::TESForm::LookupByID(a_id);
@@ -356,19 +389,50 @@ namespace
 			RetString(p, "ok");
 		}
 	};
-	// FavAdd() -> name of the effect added to favourites ("" if nothing applied yet, "=" + name if already there)
+	// FavAdd() -> name added ("" if nothing applied yet, "=" + name if already there)
 	class FavAddFn : public RE::GFxFunctionHandler
 	{
 	public:
 		void Call(Params& p) override
 		{
-			LoadFavs();
 			if (g_lastSpec.empty()) { RetString(p, ""); return; }
-			for (auto& f : g_favs)
-				if (f.first == g_lastSpec) { RetString(p, "=" + g_lastName); return; }
-			g_favs.emplace_back(g_lastSpec, g_lastName);
-			SaveFavs();
-			RetString(p, g_lastName);
+			std::error_code ec;
+			std::filesystem::create_directories(kFavDir, ec);
+			const std::string name = SafeName(g_lastName);
+			const auto        path = kFavDir / (name + ".txt");
+			if (std::filesystem::exists(path, ec)) { RetString(p, "=" + name); return; }
+			std::ofstream f(path, std::ios::trunc);
+			f << g_lastSpec << '\n';
+			RetString(p, name);
+		}
+	};
+	// FavApplyFile(file, targetName) -> name ("" if the file is missing)
+	class FavApplyFileFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			const std::string name = StemOf(Arg(p, 0));
+			std::ifstream     f(kFavDir / (name + ".txt"));
+			std::string       spec;
+			if (!f || !std::getline(f, spec)) { RetString(p, ""); return; }
+			while (!spec.empty() && (spec.back() == '\r' || spec.back() == ' ')) spec.pop_back();
+			ApplySpec(spec, Arg(p, 1));
+			g_lastSpec = spec;
+			g_lastName = name;
+			RetString(p, name);
+		}
+	};
+	// FavRemoveFile(file) -> name removed ("" if none)
+	class FavRemoveFileFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			const std::string name = StemOf(Arg(p, 0));
+			std::error_code   ec;
+			const bool        ok = std::filesystem::remove(kFavDir / (name + ".txt"), ec);
+			RetString(p, ok ? name : std::string());
 		}
 	};
 	class FavCountFn : public RE::GFxFunctionHandler
@@ -444,53 +508,11 @@ namespace
 		}
 	};
 
-	// Writes SAMFx_effects.txt (next to SAMFx.log): every base game / DLC magic effect that has a visual on the target
-	void DumpEffects()
-	{
-		ScanAll();
-		auto dir = SKSE::log::log_directory();
-		auto* dh = RE::TESDataHandler::GetSingleton();
-		if (!dir || !dh) return;
-		auto  path = *dir / "SAMFx_effects.txt";
-		std::FILE* out = nullptr;
-		if (_wfopen_s(&out, path.c_str(), L"w") != 0 || !out) return;
-		auto ed = [](RE::TESForm* f) -> std::string {
-			if (!f) return "-";
-			auto it = g_edid.find(f->GetFormID());
-			return it != g_edid.end() ? it->second : "?";
-		};
-		std::fprintf(out, "MGEF|file|localid|name|skill|archetype|shader|hitart\n");
-		int n = 0;
-		for (auto* m : dh->GetFormArray<RE::EffectSetting>()) {
-			if (!m) continue;
-			auto* file = m->GetFile(0);
-			if (!file || !IsBaseFile(file->fileName)) continue;
-			if (!m->data.effectShader && !m->data.hitEffectArt) continue;
-			const char* name = m->GetFullName();
-			std::fprintf(out, "MGEF|%s|%X|%s|%d|%d|%s|%s\n", file->fileName, (m->GetFormID() & 0xFFFFFF), name ? name : "",
-				static_cast<int>(m->data.associatedSkill), static_cast<int>(m->data.archetype),
-				ed(m->data.effectShader).c_str(), ed(m->data.hitEffectArt).c_str());
-			++n;
-		}
-		auto dumpList = [&](const char* tag, std::vector<Entry>& l) {
-			for (auto& e : l) {
-				auto* f = RE::TESForm::LookupByID(e.id);
-				auto* file = f ? f->GetFile(0) : nullptr;
-				std::fprintf(out, "%s|%s|%X|%s\n", tag, file ? file->fileName : "?", f ? (f->GetFormID() & 0xFFFFFF) : 0u, e.edid.c_str());
-			}
-		};
-		dumpList("EFSH", g_shaders);
-		dumpList("ARTO", g_art);
-		dumpList("RFCT", g_vfx);
-		std::fclose(out);
-		SKSE::log::info("SAMFx: wrote {} magic effects to SAMFx_effects.txt", n);
-	}
-
 	// Version() -> plugin version string (lets the menu check the plugin is installed)
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.3"); }
+		void Call(Params& p) override { RetString(p, "1.4"); }
 	};
 
 	template <class T>
@@ -521,6 +543,8 @@ namespace
 		Add<FavRemoveFn>(a_view, a_root, "FavRemove");
 		Add<FavNamesFn>(a_view, a_root, "FavNames");
 		Add<NamesFn>(a_view, a_root, "Names");
+		Add<FavApplyFileFn>(a_view, a_root, "FavApplyFile");
+		Add<FavRemoveFileFn>(a_view, a_root, "FavRemoveFile");
 		return true;
 	}
 }
@@ -582,7 +606,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.3 loaded");
+	SKSE::log::info("SAMFx 1.4 loaded");
 	auto* sf = SKSE::GetScaleformInterface();
 	if (!sf) {
 		SKSE::log::error("SAMFx: no Scaleform interface");
@@ -596,7 +620,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 				ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
 				SKSE::log::info("SAMFx: watching for Screen Archer Menu");
 			}
-			DumpEffects();
+			EnsureFavDir();
 		}
 	});
 	return true;
