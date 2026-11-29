@@ -14,6 +14,7 @@
 #include <objbase.h>
 #include <wincodec.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -41,6 +42,17 @@ namespace
 	PresentFn         g_origPresent = nullptr;
 	bool              g_hooked = false;
 	std::atomic<bool> g_pending{ false };
+	std::atomic<int>  g_delay{ 0 };  // frames to wait (cursor hidden first)
+
+	void CursorVisible(bool a_on)
+	{
+		SKSE::GetTaskInterface()->AddUITask([a_on] {
+			auto* ui = RE::UI::GetSingleton();
+			if (!ui) return;
+			auto menu = ui->GetMenu(RE::BSFixedString("Cursor Menu"));
+			if (menu && menu->uiMovie) menu->uiMovie->SetVisible(a_on);
+		});
+	}
 	bool              g_crop = false;
 	std::wstring      g_path;
 	std::mutex        g_lock;
@@ -69,16 +81,21 @@ namespace
 		return std::abs(a[0] - b[0]) <= t && std::abs(a[1] - b[1]) <= t && std::abs(a[2] - b[2]) <= t;
 	}
 	bool Greyish(const std::uint8_t* p) { return std::abs(p[0] - p[1]) <= 10 && std::abs(p[1] - p[2]) <= 10; }
+	// a row/column counts as matte if nearly all of it is the matte colour (a few particles or the cursor may cross it)
 	bool RowSolid(const Img& m, int y, int x0, int x1, const std::uint8_t* ref)
 	{
+		int bad = 0;
+		const int allow = std::max(2, (x1 - x0) * 3 / 100);
 		for (int x = x0; x < x1; ++x)
-			if (!Near(m.at(x, y), ref, 12)) return false;
+			if (!Near(m.at(x, y), ref, 14) && ++bad > allow) return false;
 		return true;
 	}
 	bool ColSolid(const Img& m, int x, int y0, int y1, const std::uint8_t* ref)
 	{
+		int bad = 0;
+		const int allow = std::max(2, (y1 - y0) * 3 / 100);
 		for (int y = y0; y < y1; ++y)
-			if (!Near(m.at(x, y), ref, 12)) return false;
+			if (!Near(m.at(x, y), ref, 14) && ++bad > allow) return false;
 		return true;
 	}
 	void TrimMattes(const Img& m, int& x0, int& y0, int& x1, int& y1)
@@ -226,7 +243,11 @@ namespace
 
 	HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* a_sc, UINT a_sync, UINT a_flags)
 	{
-		if (g_pending.exchange(false)) Capture(a_sc);
+		if (g_pending && --g_delay <= 0) {
+			g_pending = false;
+			Capture(a_sc);
+			CursorVisible(true);
+		}
 		return g_origPresent(a_sc, a_sync, a_flags);
 	}
 
@@ -277,6 +298,8 @@ namespace Photo
 			g_path = (dir / file).wstring();
 			g_crop = a_crop;
 		}
+		CursorVisible(false);
+		g_delay = 3;
 		g_pending = true;
 		return file;
 	}
