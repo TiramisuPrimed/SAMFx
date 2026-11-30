@@ -13,6 +13,18 @@ jobs:
         with:
           submodules: recursive
 
+      # Skyrim 1.7.99+ needs plugins built with a CommonLib that knows Address Library format 5.
+      # The template pins an old CommonLibSSE-NG (v6.0.0); switch it to v14.0.0 before building.
+      - name: Use CommonLibSSE-NG v14.0.0 (Skyrim 1.7 support)
+        shell: bash
+        run: |
+          cd lib/commonlibsse-ng
+          git remote -v
+          git fetch --tags --force origin
+          git checkout v14.0.0 || { echo "tag v14.0.0 not found, available tags:"; git tag | tail -20; exit 1; }
+          git submodule update --init --recursive
+          git log -1 --oneline
+
       - name: Install xmake
         uses: xmake-io/github-action-setup-xmake@v1
         with:
