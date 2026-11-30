@@ -15,6 +15,8 @@
 #include <wincodec.h>
 
 #include <algorithm>
+#include <fstream>
+#include <cwchar>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -55,6 +57,32 @@ namespace
 	}
 	bool              g_crop = false;
 	std::wstring      g_path;
+	std::atomic<int>  g_copyMode{ 0 };  // 0 off, 1 Full HD, 2 4:5 social
+	const wchar_t*    kIni = L"Data\\SAM\\SAMFx.ini";
+
+	std::wstring Wide(const std::string& a_utf8)
+	{
+		if (a_utf8.empty()) return {};
+		const int    n = MultiByteToWideChar(CP_UTF8, 0, a_utf8.c_str(), -1, nullptr, 0);
+		std::wstring w(n > 0 ? n - 1 : 0, L'\0');
+		if (n > 0) MultiByteToWideChar(CP_UTF8, 0, a_utf8.c_str(), -1, w.data(), n);
+		return w;
+	}
+	std::string Narrow(const std::wstring& a_w)
+	{
+		if (a_w.empty()) return {};
+		const int   n = WideCharToMultiByte(CP_UTF8, 0, a_w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+		std::string s(n > 0 ? n - 1 : 0, '\0');
+		if (n > 0) WideCharToMultiByte(CP_UTF8, 0, a_w.c_str(), -1, s.data(), n, nullptr, nullptr);
+		return s;
+	}
+	std::wstring Clean(std::wstring a)  // file-name safe
+	{
+		for (auto& c : a)
+			if (wcschr(L"\\/:*?\"<>|", c) || c < 32) c = L'_';
+		while (!a.empty() && (a.back() == L' ' || a.back() == L'.')) a.pop_back();
+		return a;
+	}
 	std::mutex        g_lock;
 
 	// ---- find the game's swap chain (member names differ between CommonLib builds) ----
@@ -146,6 +174,51 @@ namespace
 		return ok;
 	}
 
+	// ---- smaller copy: box-filtered resize of a region, optionally centre-cropped to a target shape ----
+	Img Resized(const Img& m, int x0, int y0, int x1, int y1, int a_w, int a_h)
+	{
+		Img out{ a_w, a_h, {} };
+		out.bgr.resize(static_cast<std::size_t>(a_w) * a_h * 3);
+		const double sx = double(x1 - x0) / a_w, sy = double(y1 - y0) / a_h;
+		for (int y = 0; y < a_h; ++y) {
+			const int ya = y0 + int(y * sy), yb = (std::max)(ya + 1, (std::min)(y1, y0 + int((y + 1) * sy)));
+			for (int x = 0; x < a_w; ++x) {
+				const int xa = x0 + int(x * sx), xb = (std::max)(xa + 1, (std::min)(x1, x0 + int((x + 1) * sx)));
+				unsigned  sum[3] = { 0, 0, 0 }, n = 0;
+				for (int yy = ya; yy < yb; ++yy)
+					for (int xx = xa; xx < xb; ++xx, ++n) {
+						const std::uint8_t* p = m.at(xx, yy);
+						sum[0] += p[0]; sum[1] += p[1]; sum[2] += p[2];
+					}
+				std::uint8_t* o = &out.bgr[(static_cast<std::size_t>(y) * a_w + x) * 3];
+				for (int c = 0; c < 3; ++c) o[c] = static_cast<std::uint8_t>(n ? sum[c] / n : 0);
+			}
+		}
+		return out;
+	}
+	void WriteCopy(const std::wstring& a_path, const Img& m, int x0, int y0, int x1, int y1, int a_mode)
+	{
+		int w = x1 - x0, h = y1 - y0, tw, th;
+		std::wstring suffix;
+		if (a_mode == 1) {  // Full HD: 1920 wide, same shape (skipped if the photo is not bigger)
+			if (w <= 1920) return;
+			tw = 1920;
+			th = (std::max)(1, int(double(h) * 1920.0 / w + 0.5));
+			suffix = L" (Full HD).png";
+		} else {  // 4:5 for social media: centre-cropped to 4:5, 1080x1350
+			if (w * 5 > h * 4) { const int nw = h * 4 / 5; x0 += (w - nw) / 2; x1 = x0 + nw; }
+			else { const int nh = w * 5 / 4; y0 += (h - nh) / 2; y1 = y0 + nh; }
+			tw = 1080;
+			th = 1350;
+			suffix = L" (4x5).png";
+		}
+		std::wstring p = a_path;
+		if (p.size() > 4) p = p.substr(0, p.size() - 4);
+		const Img small = Resized(m, x0, y0, x1, y1, tw, th);
+		if (WritePng(p + suffix, small, 0, 0, tw, th)) SKSE::log::info("Photo copy saved ({}x{})", tw, th);
+		else SKSE::log::warn("Photo: could not write the copy");
+	}
+
 	// ---- read the back buffer (render thread), then crop + encode on a worker thread ----
 	void Capture(IDXGISwapChain* a_sc)
 	{
@@ -232,12 +305,14 @@ namespace
 			path = g_path;
 			crop = g_crop;
 		}
-		std::thread([img = std::move(img), path, crop]() {
+		const int mode = g_copyMode;
+		std::thread([img = std::move(img), path, crop, mode]() {
 			int x0 = 0, y0 = 0, x1 = img.w, y1 = img.h;
 			if (crop) TrimMattes(img, x0, y0, x1, y1);
 			const bool ok = WritePng(path, img, x0, y0, x1, y1);
 			if (ok) SKSE::log::info("Photo saved ({}x{}{})", x1 - x0, y1 - y0, crop ? ", cropped" : "");
 			else SKSE::log::warn("Photo: could not write the PNG");
+			if (ok && mode > 0) WriteCopy(path, img, x0, y0, x1, y1, mode);
 		}).detach();
 	}
 
@@ -277,10 +352,14 @@ namespace Photo
 		vt[8] = reinterpret_cast<void*>(&HookedPresent);
 		VirtualProtect(&vt[8], sizeof(void*), old, &old);
 		g_hooked = true;
-		SKSE::log::info("Photo: ready, photos go to {}", Folder().string());
+		std::wifstream f(kIni);
+		std::wstring   line;
+		while (std::getline(f, line))
+			if (line.rfind(L"PhotoCopy=", 0) == 0 && line.size() > 10) g_copyMode = std::clamp(line[10] - L'0', 0, 2);
+		SKSE::log::info("Photo: ready, photos go to {} (extra copy mode {})", Folder().string(), g_copyMode.load());
 	}
 
-	std::string Take(bool a_crop)
+	std::string Take(bool a_crop, const std::string& a_character, const std::string& a_place)
 	{
 		if (!g_hooked) return {};
 		std::error_code ec;
@@ -289,10 +368,16 @@ namespace Photo
 		const std::time_t t = std::time(nullptr);
 		std::tm           tm{};
 		localtime_s(&tm, &t);
-		char name[64];
-		std::strftime(name, sizeof(name), "SAM %Y-%m-%d %H-%M-%S", &tm);
-		std::string file = std::string(name) + ".png";
-		for (int i = 2; std::filesystem::exists(dir / file, ec); ++i) file = std::string(name) + " (" + std::to_string(i) + ").png";
+		wchar_t stamp[64];
+		wcsftime(stamp, 64, L"%Y-%m-%d %H-%M-%S", &tm);
+		std::wstring base;
+		for (const std::string& part : { a_character, a_place }) {
+			const std::wstring w = Clean(Wide(part));
+			if (!w.empty()) base += w + L" - ";
+		}
+		base = base.empty() ? std::wstring(L"SAM ") + stamp : base + stamp;
+		std::wstring file = base + L".png";
+		for (int i = 2; std::filesystem::exists(dir / file, ec); ++i) file = base + L" (" + std::to_wstring(i) + L").png";
 		{
 			std::lock_guard l(g_lock);
 			g_path = (dir / file).wstring();
@@ -301,6 +386,17 @@ namespace Photo
 		CursorVisible(false);
 		g_delay = 3;
 		g_pending = true;
-		return file;
+		return Narrow(file);
 	}
+
+	void SetCopyMode(int a_mode)
+	{
+		g_copyMode = std::clamp(a_mode, 0, 2);
+		std::error_code ec;
+		std::filesystem::create_directories(std::filesystem::path(kIni).parent_path(), ec);
+		std::wofstream f(kIni, std::ios::trunc);
+		f << L"PhotoCopy=" << g_copyMode.load() << L"\n";
+		SKSE::log::info("Photo: extra copy mode {}", g_copyMode.load());
+	}
+	int CopyMode() { return g_copyMode; }
 }
