@@ -19,6 +19,8 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <chrono>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -318,27 +320,52 @@ namespace
 		f << "AutoCameraFix=" << (g_autoCamFix ? 1 : 0) << '\n';
 	}
 
+	// What the camera is doing right now (for the log) and how far it is from the player.
+	template <class C>
+	int CamStateId(C* a_cam)
+	{
+		if constexpr (requires { a_cam->currentState->id; }) return a_cam->currentState ? static_cast<int>(a_cam->currentState->id) : -1;
+		else return -1;
+	}
+	float CamDistance()
+	{
+		auto* pc = RE::PlayerCharacter::GetSingleton();
+		auto* cam = WorldCamera<RE::Main>();
+		if (!pc || !cam) return -1.0f;
+		RE::NiPoint3 p = pc->GetPosition();
+		p.z += 100.0f;
+		return cam->world.translate.GetDistance(p);
+	}
+
 	bool SyncPlayer(bool a_force)
 	{
 		if (!a_force && !g_autoCamFix) return false;
-		if (auto* cam = RE::PlayerCamera::GetSingleton()) LeaveFreeCamera(cam);
+		auto* cam = RE::PlayerCamera::GetSingleton();
+		const int   state = cam ? CamStateId(cam) : -1;
+		const float dist = CamDistance();
+		SKSE::log::info("Camera check: state {}, camera {:.0f} units from the player", state, dist);
+		bool fixed = cam && LeaveFreeCamera(cam);
 		auto* pc = RE::PlayerCharacter::GetSingleton();
 		auto* root = pc ? pc->Get3D() : nullptr;
-		if (!pc || !root) return false;
-		const RE::NiPoint3 ref = pc->GetPosition();
-		const RE::NiPoint3 body = root->world.translate;
-		const float        off = ref.GetDistance(body);
-		if (off > 30.0f) {
-			SKSE::log::info("Camera fix: body is {:.0f} units away from the player position - moving the position", off);
-			pc->SetPosition(body, true);  // Actor version: also moves the character controller
-		} else if (!a_force) {
-			return false;
+		if (pc && root) {
+			const RE::NiPoint3 body = root->world.translate;
+			const float        off = pc->GetPosition().GetDistance(body);
+			if (off > 30.0f) {
+				SKSE::log::info("Camera fix: body is {:.0f} units away from the player position - moving the position", off);
+				pc->SetPosition(body, true);  // Actor version: also moves the character controller
+				fixed = true;
+			}
 		}
-		if (auto* cam = RE::PlayerCamera::GetSingleton(); cam && !cam->IsInFirstPerson()) {
-			cam->ForceFirstPerson();
+		// 0 = first person, 9 = third person: anything else (free, furniture, animated, ...) or a camera parked
+		// far away from the player gets reset to the normal third person camera
+		const bool odd = state != 0 && state != 9 && state != -1;
+		if (cam && (a_force || fixed || odd || dist > 800.0f)) {
+			if (!cam->IsInFirstPerson()) cam->ForceFirstPerson();
 			cam->ForceThirdPerson();
+			SKSE::log::info("Camera fix: camera reset to third person");
+			fixed = true;
 		}
-		return true;
+		return fixed;
 	}
 
 	// ---------- Flash helpers ----------
@@ -703,7 +730,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.15"); }
+		void Call(Params& p) override { RetString(p, "1.16"); }
 	};
 
 	template <class T>
@@ -763,7 +790,10 @@ namespace
 				if (Lower(std::string(a_event->menuName.c_str())).find("screenarcher") != std::string::npos) {
 					static bool seen = false;
 					if (!seen) { seen = true; SKSE::log::info("SAM menu closing detected ({})", a_event->menuName.c_str()); }
-					SKSE::GetTaskInterface()->AddTask([] { SyncPlayer(false); });
+					std::thread([] {
+						std::this_thread::sleep_for(std::chrono::milliseconds(400));
+						SKSE::GetTaskInterface()->AddTask([] { SyncPlayer(false); });
+					}).detach();
 				}
 				return RE::BSEventNotifyControl::kContinue;
 			}
@@ -794,7 +824,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.15 loaded");
+	SKSE::log::info("SAMFx 1.16 loaded");
 	LoadSettings();
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
