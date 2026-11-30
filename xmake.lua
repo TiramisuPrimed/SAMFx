@@ -2,8 +2,8 @@
 includes("lib/commonlibsse-ng")
 
 -- set project constants
-set_project("commonlibsse-ng-template")
-set_version("0.0.0")
+set_project("SAMFx")
+set_version("1.12.0")
 set_license("GPL-3.0")
 set_languages("c++23")
 set_warnings("allextra")
@@ -13,11 +13,11 @@ add_rules("mode.debug", "mode.releasedbg")
 add_rules("plugin.vsxmake.autoupdate")
 
 -- define targets
-target("commonlibsse-ng-template")
+target("SAMFx")
     add_rules("commonlibsse-ng.plugin", {
-        name = "commonlibsse-ng-template",
-        author = "libxse",
-        description = "SKSE64 plugin template using CommonLibSSE-NG"
+        name = "SAMFx",
+        author = "TiramisuPrimed",
+        description = "Helper plugin for the Screen Archery add-on for Screen Archer Menu"
     })
 
     -- add src files
