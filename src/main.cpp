@@ -282,92 +282,6 @@ namespace
 		else Enb::RestoreDof();
 	}
 
-	// ---------- camera fix: player's body and the game's idea of the player position drifted apart ----------
-	// After posing / moving with SAM the visible body can end up somewhere else than the player reference the
-	// third person camera orbits around. We move the reference to where the body is and re-seat the camera.
-	// SAM's free camera (or "tfc") left on after closing SAM: the view stays where the camera was parked
-	// while the character is somewhere else. Turn it off so the normal camera follows the player again.
-	template <class C>
-	bool LeaveFreeCamera(C* a_cam)
-	{
-		if constexpr (requires { a_cam->IsInFreeCameraMode(); a_cam->ToggleFreeCameraMode(false); }) {
-			if (!a_cam->IsInFreeCameraMode()) return false;
-			a_cam->ToggleFreeCameraMode(false);
-			SKSE::log::info("Camera fix: free camera was still on after closing SAM - switched back to the normal camera");
-			return true;
-		} else {
-			static bool warned = false;
-			if (!warned) { SKSE::log::warn("Camera fix: free camera check not available in this CommonLib build"); warned = true; }
-			return false;
-		}
-	}
-
-	// ---------- settings (Data\SAM\SAMFx.ini) ----------
-	const std::filesystem::path kIni = "Data\\SAM\\SAMFx.ini";
-	bool                        g_autoCamFix = true;  // fix the camera by itself when SAM closes
-	void LoadSettings()
-	{
-		std::ifstream f(kIni);
-		std::string   line;
-		while (std::getline(f, line))
-			if (line.rfind("AutoCameraFix=", 0) == 0) g_autoCamFix = line.size() > 14 && line[14] != '0';
-	}
-	void SaveSettings()
-	{
-		std::error_code ec;
-		std::filesystem::create_directories(kIni.parent_path(), ec);
-		std::ofstream f(kIni, std::ios::trunc);
-		f << "AutoCameraFix=" << (g_autoCamFix ? 1 : 0) << '\n';
-	}
-
-	// What the camera is doing right now (for the log) and how far it is from the player.
-	template <class C>
-	int CamStateId(C* a_cam)
-	{
-		if constexpr (requires { a_cam->currentState->id; }) return a_cam->currentState ? static_cast<int>(a_cam->currentState->id) : -1;
-		else return -1;
-	}
-	float CamDistance()
-	{
-		auto* pc = RE::PlayerCharacter::GetSingleton();
-		auto* cam = WorldCamera<RE::Main>();
-		if (!pc || !cam) return -1.0f;
-		RE::NiPoint3 p = pc->GetPosition();
-		p.z += 100.0f;
-		return cam->world.translate.GetDistance(p);
-	}
-
-	bool SyncPlayer(bool a_force)
-	{
-		if (!a_force && !g_autoCamFix) return false;
-		auto* cam = RE::PlayerCamera::GetSingleton();
-		const int   state = cam ? CamStateId(cam) : -1;
-		const float dist = CamDistance();
-		SKSE::log::info("Camera check: state {}, camera {:.0f} units from the player", state, dist);
-		bool fixed = cam && LeaveFreeCamera(cam);
-		auto* pc = RE::PlayerCharacter::GetSingleton();
-		auto* root = pc ? pc->Get3D() : nullptr;
-		if (pc && root) {
-			const RE::NiPoint3 body = root->world.translate;
-			const float        off = pc->GetPosition().GetDistance(body);
-			if (off > 30.0f) {
-				SKSE::log::info("Camera fix: body is {:.0f} units away from the player position - moving the position", off);
-				pc->SetPosition(body, true);  // Actor version: also moves the character controller
-				fixed = true;
-			}
-		}
-		// 0 = first person, 9 = third person: anything else (free, furniture, animated, ...) or a camera parked
-		// far away from the player gets reset to the normal third person camera
-		const bool odd = state != 0 && state != 9 && state != -1;
-		if (cam && (a_force || fixed || odd || dist > 800.0f)) {
-			if (!cam->IsInFirstPerson()) cam->ForceFirstPerson();
-			cam->ForceThirdPerson();
-			SKSE::log::info("Camera fix: camera reset to third person");
-			fixed = true;
-		}
-		return fixed;
-	}
-
 	// ---------- Flash helpers ----------
 	std::string Arg(const RE::GFxFunctionHandler::Params& p, std::uint32_t i)
 	{
@@ -703,34 +617,10 @@ namespace
 			if (p.retVal) p.retVal->SetBoolean(true);
 		}
 	};
-	// FixCamera(): put the camera back on the character (also runs by itself when SAM closes, if needed)
-	class FixCameraFn : public RE::GFxFunctionHandler
-	{
-	public:
-		void Call(Params& p) override
-		{
-			SKSE::GetTaskInterface()->AddTask([] { SyncPlayer(true); });
-			if (p.retVal) p.retVal->SetBoolean(true);
-		}
-	};
-	// AutoCamFix() -> current setting; AutoCamFix(bool) sets and saves it
-	class AutoCamFixFn : public RE::GFxFunctionHandler
-	{
-	public:
-		void Call(Params& p) override
-		{
-			if (p.argCount > 0 && p.args[0].IsBool()) {
-				g_autoCamFix = p.args[0].GetBool();
-				SaveSettings();
-				SKSE::log::info("Automatic camera fix {}", g_autoCamFix ? "on" : "off");
-			}
-			if (p.retVal) p.retVal->SetBoolean(g_autoCamFix);
-		}
-	};
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.16"); }
+		void Call(Params& p) override { RetString(p, "1.17"); }
 	};
 
 	template <class T>
@@ -769,8 +659,6 @@ namespace
 		Add<EyeScreenFn>(a_movie, &obj, "EyeScreen");
 		Add<FocusPointFn>(a_movie, &obj, "FocusPoint");
 		Add<LocationNameFn>(a_movie, &obj, "LocationName");
-		Add<FixCameraFn>(a_movie, &obj, "FixCamera");
-		Add<AutoCamFixFn>(a_movie, &obj, "AutoCamFix");
 		Add<VersionFn>(a_movie, &obj, "Version");
 		global.SetMember("SAMFx", obj);
 	}
@@ -786,17 +674,7 @@ namespace
 		RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
 		{
 			if (!a_event) return RE::BSEventNotifyControl::kContinue;
-			if (!a_event->opening) {  // SAM closing: fix a drifted player position so the camera finds the body again
-				if (Lower(std::string(a_event->menuName.c_str())).find("screenarcher") != std::string::npos) {
-					static bool seen = false;
-					if (!seen) { seen = true; SKSE::log::info("SAM menu closing detected ({})", a_event->menuName.c_str()); }
-					std::thread([] {
-						std::this_thread::sleep_for(std::chrono::milliseconds(400));
-						SKSE::GetTaskInterface()->AddTask([] { SyncPlayer(false); });
-					}).detach();
-				}
-				return RE::BSEventNotifyControl::kContinue;
-			}
+			if (!a_event->opening) return RE::BSEventNotifyControl::kContinue;
 			auto* ui = RE::UI::GetSingleton();
 			if (!ui) return RE::BSEventNotifyControl::kContinue;
 			auto menu = ui->GetMenu(a_event->menuName);
@@ -824,8 +702,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.16 loaded");
-	LoadSettings();
+	SKSE::log::info("SAMFx 1.17 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
