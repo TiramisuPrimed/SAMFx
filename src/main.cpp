@@ -283,8 +283,45 @@ namespace
 	// ---------- camera fix: player's body and the game's idea of the player position drifted apart ----------
 	// After posing / moving with SAM the visible body can end up somewhere else than the player reference the
 	// third person camera orbits around. We move the reference to where the body is and re-seat the camera.
+	// SAM's free camera (or "tfc") left on after closing SAM: the view stays where the camera was parked
+	// while the character is somewhere else. Turn it off so the normal camera follows the player again.
+	template <class C>
+	bool LeaveFreeCamera(C* a_cam)
+	{
+		if constexpr (requires { a_cam->IsInFreeCameraMode(); a_cam->ToggleFreeCameraMode(false); }) {
+			if (!a_cam->IsInFreeCameraMode()) return false;
+			a_cam->ToggleFreeCameraMode(false);
+			SKSE::log::info("Camera fix: free camera was still on after closing SAM - switched back to the normal camera");
+			return true;
+		} else {
+			static bool warned = false;
+			if (!warned) { SKSE::log::warn("Camera fix: free camera check not available in this CommonLib build"); warned = true; }
+			return false;
+		}
+	}
+
+	// ---------- settings (Data\SAM\SAMFx.ini) ----------
+	const std::filesystem::path kIni = "Data\\SAM\\SAMFx.ini";
+	bool                        g_autoCamFix = true;  // fix the camera by itself when SAM closes
+	void LoadSettings()
+	{
+		std::ifstream f(kIni);
+		std::string   line;
+		while (std::getline(f, line))
+			if (line.rfind("AutoCameraFix=", 0) == 0) g_autoCamFix = line.size() > 14 && line[14] != '0';
+	}
+	void SaveSettings()
+	{
+		std::error_code ec;
+		std::filesystem::create_directories(kIni.parent_path(), ec);
+		std::ofstream f(kIni, std::ios::trunc);
+		f << "AutoCameraFix=" << (g_autoCamFix ? 1 : 0) << '\n';
+	}
+
 	bool SyncPlayer(bool a_force)
 	{
+		if (!a_force && !g_autoCamFix) return false;
+		if (auto* cam = RE::PlayerCamera::GetSingleton()) LeaveFreeCamera(cam);
 		auto* pc = RE::PlayerCharacter::GetSingleton();
 		auto* root = pc ? pc->Get3D() : nullptr;
 		if (!pc || !root) return false;
@@ -649,10 +686,24 @@ namespace
 			if (p.retVal) p.retVal->SetBoolean(true);
 		}
 	};
+	// AutoCamFix() -> current setting; AutoCamFix(bool) sets and saves it
+	class AutoCamFixFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			if (p.argCount > 0 && p.args[0].IsBool()) {
+				g_autoCamFix = p.args[0].GetBool();
+				SaveSettings();
+				SKSE::log::info("Automatic camera fix {}", g_autoCamFix ? "on" : "off");
+			}
+			if (p.retVal) p.retVal->SetBoolean(g_autoCamFix);
+		}
+	};
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.14"); }
+		void Call(Params& p) override { RetString(p, "1.15"); }
 	};
 
 	template <class T>
@@ -692,6 +743,7 @@ namespace
 		Add<FocusPointFn>(a_movie, &obj, "FocusPoint");
 		Add<LocationNameFn>(a_movie, &obj, "LocationName");
 		Add<FixCameraFn>(a_movie, &obj, "FixCamera");
+		Add<AutoCamFixFn>(a_movie, &obj, "AutoCamFix");
 		Add<VersionFn>(a_movie, &obj, "Version");
 		global.SetMember("SAMFx", obj);
 	}
@@ -742,7 +794,8 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.14 loaded");
+	SKSE::log::info("SAMFx 1.15 loaded");
+	LoadSettings();
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
