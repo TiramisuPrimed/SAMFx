@@ -9,6 +9,7 @@
 #include <spdlog/sinks/basic_file_sink.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -636,7 +637,96 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.18"); }
+		void Call(Params& p) override { RetString(p, "1.19"); }
+	};
+
+	// ---- Take Photo hotkey (Shift+X by default), works on every SAM page while SAM is open ----
+	std::atomic<bool> g_learnKey{ false };
+	std::string       g_samMenu;  // SAM's menu name, remembered when it opens
+
+	// calls _global.sam.ScreenArcherMenu.prototype.<fn>(arg) in SAM's menu
+	void CallSam(const char* a_fn, std::string a_arg)
+	{
+		SKSE::GetTaskInterface()->AddUITask([fn = std::string(a_fn), arg = std::move(a_arg)] {
+			auto* ui = RE::UI::GetSingleton();
+			if (!ui || g_samMenu.empty()) return;
+			auto menu = ui->GetMenu(RE::BSFixedString(g_samMenu.c_str()));
+			if (!menu || !menu->uiMovie) return;
+			RE::GFxValue proto;
+			if (!menu->uiMovie->GetVariable(&proto, "_global.sam.ScreenArcherMenu.prototype") || !proto.IsObject()) return;
+			RE::GFxValue a(arg.c_str());
+			proto.Invoke(fn.c_str(), nullptr, &a, 1);
+		});
+	}
+
+	class InputSink : public RE::BSTEventSink<RE::InputEvent*>
+	{
+	public:
+		static InputSink* Get()
+		{
+			static InputSink s;
+			return &s;
+		}
+		RE::BSEventNotifyControl ProcessEvent(RE::InputEvent* const* a_event, RE::BSTEventSource<RE::InputEvent*>*) override
+		{
+			if (!a_event) return RE::BSEventNotifyControl::kContinue;
+			for (auto* e = *a_event; e; e = e->next) {
+				if (e->GetEventType() != RE::INPUT_EVENT_TYPE::kButton) continue;
+				auto* b = e->AsButtonEvent();
+				if (!b || b->GetDevice() != RE::INPUT_DEVICE::kKeyboard) continue;
+				const auto key = static_cast<int>(b->GetIDCode());
+				int        bit = 0;
+				if (key == 0x2A || key == 0x36) bit = 1;       // Shift
+				else if (key == 0x1D || key == 0x9D) bit = 2;  // Ctrl
+				else if (key == 0x38 || key == 0xB8) bit = 4;  // Alt
+				if (bit) {
+					if (b->IsPressed()) m_mods |= bit;
+					else m_mods &= ~bit;
+					continue;
+				}
+				if (!b->IsDown()) continue;
+				auto* ui = RE::UI::GetSingleton();
+				if (!ui || g_samMenu.empty() || !ui->IsMenuOpen(RE::BSFixedString(g_samMenu.c_str()))) {
+					g_learnKey = false;
+					continue;
+				}
+				if (g_learnKey) {
+					g_learnKey = false;
+					if (key == 0x01) {  // Esc: keep the old key
+						CallSam("FxPhotoKeyDone", "");
+						continue;
+					}
+					Photo::SetHotKey(key, m_mods);
+					CallSam("FxPhotoKeyDone", Photo::KeyName());
+					continue;
+				}
+				if (key == Photo::HotKey() && m_mods == Photo::HotMods()) {
+					SKSE::log::info("Take Photo hotkey pressed");
+					CallSam("FxPhotoHot", "");
+				}
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+
+	private:
+		int m_mods = 0;
+	};
+
+	// PhotoKeyLearn() -> current hotkey name; the next key pressed in SAM becomes the new Take Photo hotkey
+	class PhotoKeyLearnFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			g_learnKey = true;
+			RetString(p, Photo::KeyName());
+		}
+	};
+	// PhotoKeyName() -> e.g. "Shift+X"
+	class PhotoKeyNameFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override { RetString(p, Photo::KeyName()); }
 	};
 
 	template <class T>
@@ -676,6 +766,8 @@ namespace
 		Add<EyeScreenFn>(a_movie, &obj, "EyeScreen");
 		Add<FocusPointFn>(a_movie, &obj, "FocusPoint");
 		Add<LocationNameFn>(a_movie, &obj, "LocationName");
+		Add<PhotoKeyLearnFn>(a_movie, &obj, "PhotoKeyLearn");
+		Add<PhotoKeyNameFn>(a_movie, &obj, "PhotoKeyName");
 		Add<VersionFn>(a_movie, &obj, "Version");
 		global.SetMember("SAMFx", obj);
 	}
@@ -698,7 +790,10 @@ namespace
 			if (!menu || !menu->uiMovie) return RE::BSEventNotifyControl::kContinue;
 			auto*       def = menu->uiMovie->GetMovieDef();
 			std::string url = (def && def->GetFileURL()) ? def->GetFileURL() : "";
-			if (Lower(url).find("screenarcher") != std::string::npos) Inject(menu->uiMovie.get());
+			if (Lower(url).find("screenarcher") != std::string::npos) {
+				g_samMenu = a_event->menuName.c_str();
+				Inject(menu->uiMovie.get());
+			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
 	};
@@ -719,10 +814,11 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.18 loaded");
+	SKSE::log::info("SAMFx 1.19 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
+			if (auto* input = RE::BSInputDeviceManager::GetSingleton()) input->AddEventSink(InputSink::Get());
 			Photo::Install();
 			std::error_code ec;
 			std::filesystem::create_directories(kFavDir, ec);
