@@ -282,6 +282,20 @@ namespace
 		else Enb::RestoreDof();
 	}
 
+	// where the player is: location, else cell, else worldspace ("" if unknown)
+	std::string CurrentLocation()
+	{
+		std::string n;
+		if (auto* pc = RE::PlayerCharacter::GetSingleton()) {
+			if (auto* loc = pc->GetCurrentLocation(); loc && loc->GetFullName()) n = loc->GetFullName();
+			if (n.empty())
+				if (auto* cell = pc->GetParentCell(); cell && cell->GetFullName()) n = cell->GetFullName();
+			if (n.empty())
+				if (auto* ws = pc->GetWorldspace(); ws && ws->GetFullName()) n = ws->GetFullName();
+		}
+		return n;
+	}
+
 	// ---------- Flash helpers ----------
 	std::string Arg(const RE::GFxFunctionHandler::Params& p, std::uint32_t i)
 	{
@@ -473,13 +487,26 @@ namespace
 		}
 	};
 	// TakePhoto(crop) -> file name of the photo about to be saved ("" if unavailable)
+	// TakePhoto(crop, targetName) -> file name. Photos are named "Character - Place - date time.png".
 	class TakePhotoFn : public RE::GFxFunctionHandler
 	{
 	public:
 		void Call(Params& p) override
 		{
-			const bool crop = p.argCount > 0 && p.args[0].IsBool() && p.args[0].GetBool();
-			RetString(p, Photo::Take(crop));
+			const bool  crop = p.argCount > 0 && p.args[0].IsBool() && p.args[0].GetBool();
+			std::string who = Arg(p, 1);
+			if (who == "Screen Archer Menu" || who == "undefined") who.clear();
+			RetString(p, Photo::Take(crop, who, CurrentLocation()));
+		}
+	};
+	// PhotoCopy() -> extra copy mode (0 off, 1 Full HD, 2 4:5 social); PhotoCopy(n) sets and saves it
+	class PhotoCopyFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			if (p.argCount > 0 && p.args[0].IsNumber()) Photo::SetCopyMode(static_cast<int>(p.args[0].GetNumber()));
+			if (p.retVal) p.retVal->SetNumber(Photo::CopyMode());
 		}
 	};
 	// SetDof(strength 0..1, focus distance, range) in game units; ResetDof()
@@ -556,18 +583,7 @@ namespace
 	class LocationNameFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override
-		{
-			std::string n;
-			if (auto* pc = RE::PlayerCharacter::GetSingleton()) {
-				if (auto* loc = pc->GetCurrentLocation(); loc && loc->GetFullName()) n = loc->GetFullName();
-				if (n.empty())
-					if (auto* cell = pc->GetParentCell(); cell && cell->GetFullName()) n = cell->GetFullName();
-				if (n.empty())
-					if (auto* ws = pc->GetWorldspace(); ws && ws->GetFullName()) n = ws->GetFullName();
-			}
-			RetString(p, n);
-		}
+		void Call(Params& p) override { RetString(p, CurrentLocation()); }
 	};
 	// EyeScreen(targetName) -> "x1,y1,x2,y2,sep": both eyes on screen (0..1 from the top left, x1 <= x2) and their
 	// distance in screen heights; "" if the eyes are not on screen
@@ -620,7 +636,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.17"); }
+		void Call(Params& p) override { RetString(p, "1.18"); }
 	};
 
 	template <class T>
@@ -653,6 +669,7 @@ namespace
 		Add<CfxPresetSaveFn>(a_movie, &obj, "CfxPresetSave");
 		Add<CfxPresetLoadFn>(a_movie, &obj, "CfxPresetLoad");
 		Add<TakePhotoFn>(a_movie, &obj, "TakePhoto");
+		Add<PhotoCopyFn>(a_movie, &obj, "PhotoCopy");
 		Add<SetDofFn>(a_movie, &obj, "SetDof");
 		Add<ResetDofFn>(a_movie, &obj, "ResetDof");
 		Add<FocusCharFn>(a_movie, &obj, "FocusChar");
@@ -702,7 +719,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.17 loaded");
+	SKSE::log::info("SAMFx 1.18 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
