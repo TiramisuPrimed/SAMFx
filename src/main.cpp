@@ -590,6 +590,36 @@ namespace
 			RetString(p, n);
 		}
 	};
+	// EyeScreen(targetName) -> "x,y" (0..1 from the top left) of the point between the character's eyes, "" if off screen
+	class EyeScreenFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			std::string out;
+			auto*       ref = FindTarget(Arg(p, 0));
+			auto*       cam = WorldCamera<RE::Main>();
+			if (ref && cam) {
+				RE::NiPoint3 head = ref->GetPosition();
+				head.z += 115.0f * ref->GetScale();
+				bool node = false;
+				if (auto* root = ref->Get3D())
+					if (auto* h = root->GetObjectByName(RE::BSFixedString("NPC Head [Head]"))) { head = h->world.translate; node = true; }
+				if (node) {  // the head bone sits low in the skull: eyes are a little higher and in front
+					const float a = ref->GetAngleZ();
+					const float s = ref->GetScale();
+					head.x += std::sin(a) * 8.0f * s;
+					head.y += std::cos(a) * 8.0f * s;
+					head.z += 7.0f * s;
+				}
+				float x, y;
+				if (Project(cam, head, x, y) && x >= 0.0f && x <= 1.0f && y >= 0.0f && y <= 1.0f)
+					out = std::format("{:.4f},{:.4f}", x, 1.0f - y);
+				SKSE::log::info("Eyes of {}: screen {}", Arg(p, 0), out.empty() ? std::string("not visible") : out);
+			}
+			RetString(p, out);
+		}
+	};
 	class ResetDofFn : public RE::GFxFunctionHandler
 	{
 	public:
@@ -613,7 +643,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.12"); }
+		void Call(Params& p) override { RetString(p, "1.13"); }
 	};
 
 	template <class T>
@@ -649,6 +679,7 @@ namespace
 		Add<SetDofFn>(a_movie, &obj, "SetDof");
 		Add<ResetDofFn>(a_movie, &obj, "ResetDof");
 		Add<FocusCharFn>(a_movie, &obj, "FocusChar");
+		Add<EyeScreenFn>(a_movie, &obj, "EyeScreen");
 		Add<FocusPointFn>(a_movie, &obj, "FocusPoint");
 		Add<LocationNameFn>(a_movie, &obj, "LocationName");
 		Add<FixCameraFn>(a_movie, &obj, "FixCamera");
@@ -702,7 +733,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.12 loaded");
+	SKSE::log::info("SAMFx 1.13 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
