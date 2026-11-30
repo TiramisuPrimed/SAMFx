@@ -24,6 +24,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <format>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -59,6 +60,33 @@ namespace
 	std::wstring      g_path;
 	std::atomic<int>  g_copyMode{ 0 };  // 0 off, 1 Full HD, 2 4:5 social
 	const wchar_t*    kIni = L"Data\\SAM\\SAMFx.ini";
+	std::atomic<int>  g_key{ 0x2D };  // Take Photo hotkey (DirectInput code), default X
+	std::atomic<int>  g_mods{ 1 };    // 1 Shift, 2 Ctrl, 4 Alt
+
+	void LoadIni()
+	{
+		std::wifstream f(kIni);
+		std::wstring   line;
+		auto           num = [&](const wchar_t* k) -> int {
+			const std::size_t n = std::wcslen(k);
+			return line.size() > n ? std::wcstol(line.c_str() + n, nullptr, 10) : -1;
+		};
+		while (std::getline(f, line)) {
+			if (line.rfind(L"PhotoCopy=", 0) == 0) g_copyMode = std::clamp(num(L"PhotoCopy="), 0, 2);
+			else if (line.rfind(L"PhotoKey=", 0) == 0 && num(L"PhotoKey=") > 0 && num(L"PhotoKey=") < 256) g_key = num(L"PhotoKey=");
+			else if (line.rfind(L"PhotoKeyMods=", 0) == 0 && num(L"PhotoKeyMods=") >= 0) g_mods = num(L"PhotoKeyMods=") & 7;
+		}
+	}
+	void SaveIni()
+	{
+		std::error_code ec;
+		std::filesystem::create_directories(std::filesystem::path(kIni).parent_path(), ec);
+		std::wofstream f(kIni, std::ios::trunc);
+		f << L"PhotoCopy=" << g_copyMode.load() << L"\n";
+		f << L"; Take Photo hotkey: DirectInput key code (45 = X) and modifiers (1 Shift, 2 Ctrl, 4 Alt, add them up)\n";
+		f << L"PhotoKey=" << g_key.load() << L"\n";
+		f << L"PhotoKeyMods=" << g_mods.load() << L"\n";
+	}
 
 	std::wstring Wide(const std::string& a_utf8)
 	{
@@ -339,6 +367,8 @@ namespace Photo
 	void Install()
 	{
 		if (g_hooked) return;
+		LoadIni();
+		SKSE::log::info("Photo: hotkey {}", KeyName());
 		auto* r = RE::BSGraphics::Renderer::GetSingleton();
 		auto* sc = r ? static_cast<IDXGISwapChain*>(SwapChainOf(r)) : nullptr;
 		if (!sc) {
@@ -352,10 +382,6 @@ namespace Photo
 		vt[8] = reinterpret_cast<void*>(&HookedPresent);
 		VirtualProtect(&vt[8], sizeof(void*), old, &old);
 		g_hooked = true;
-		std::wifstream f(kIni);
-		std::wstring   line;
-		while (std::getline(f, line))
-			if (line.rfind(L"PhotoCopy=", 0) == 0 && line.size() > 10) g_copyMode = std::clamp(line[10] - L'0', 0, 2);
 		SKSE::log::info("Photo: ready, photos go to {} (extra copy mode {})", Folder().string(), g_copyMode.load());
 	}
 
@@ -392,11 +418,58 @@ namespace Photo
 	void SetCopyMode(int a_mode)
 	{
 		g_copyMode = std::clamp(a_mode, 0, 2);
-		std::error_code ec;
-		std::filesystem::create_directories(std::filesystem::path(kIni).parent_path(), ec);
-		std::wofstream f(kIni, std::ios::trunc);
-		f << L"PhotoCopy=" << g_copyMode.load() << L"\n";
+		SaveIni();
 		SKSE::log::info("Photo: extra copy mode {}", g_copyMode.load());
 	}
 	int CopyMode() { return g_copyMode; }
+
+	int  HotKey() { return g_key; }
+	int  HotMods() { return g_mods; }
+	void SetHotKey(int a_key, int a_mods)
+	{
+		g_key = a_key;
+		g_mods = a_mods & 7;
+		SaveIni();
+		SKSE::log::info("Photo: hotkey set to {}", KeyName());
+	}
+	std::string KeyName()
+	{
+		static const char* names[256] = {};
+		static bool        init = false;
+		if (!init) {
+			init = true;
+			const char* row1 = "1234567890";
+			for (int i = 0; i < 10; ++i) {
+				static char b[10][2];
+				b[i][0] = row1[i];
+				names[0x02 + i] = b[i];
+			}
+			const std::pair<int, const char*> fixed[] = {
+				{ 0x01, "Esc" }, { 0x0C, "-" }, { 0x0D, "=" }, { 0x0E, "Backspace" }, { 0x0F, "Tab" },
+				{ 0x10, "Q" }, { 0x11, "W" }, { 0x12, "E" }, { 0x13, "R" }, { 0x14, "T" }, { 0x15, "Y" }, { 0x16, "U" },
+				{ 0x17, "I" }, { 0x18, "O" }, { 0x19, "P" }, { 0x1A, "[" }, { 0x1B, "]" }, { 0x1C, "Enter" },
+				{ 0x1E, "A" }, { 0x1F, "S" }, { 0x20, "D" }, { 0x21, "F" }, { 0x22, "G" }, { 0x23, "H" }, { 0x24, "J" },
+				{ 0x25, "K" }, { 0x26, "L" }, { 0x27, ";" }, { 0x28, "'" }, { 0x29, "`" }, { 0x2B, "\\" },
+				{ 0x2C, "Z" }, { 0x2D, "X" }, { 0x2E, "C" }, { 0x2F, "V" }, { 0x30, "B" }, { 0x31, "N" }, { 0x32, "M" },
+				{ 0x33, "," }, { 0x34, "." }, { 0x35, "/" }, { 0x37, "Num *" }, { 0x39, "Space" },
+				{ 0x3B, "F1" }, { 0x3C, "F2" }, { 0x3D, "F3" }, { 0x3E, "F4" }, { 0x3F, "F5" }, { 0x40, "F6" },
+				{ 0x41, "F7" }, { 0x42, "F8" }, { 0x43, "F9" }, { 0x44, "F10" }, { 0x57, "F11" }, { 0x58, "F12" },
+				{ 0x47, "Num 7" }, { 0x48, "Num 8" }, { 0x49, "Num 9" }, { 0x4A, "Num -" }, { 0x4B, "Num 4" },
+				{ 0x4C, "Num 5" }, { 0x4D, "Num 6" }, { 0x4E, "Num +" }, { 0x4F, "Num 1" }, { 0x50, "Num 2" },
+				{ 0x51, "Num 3" }, { 0x52, "Num 0" }, { 0x53, "Num ." }, { 0x9C, "Num Enter" }, { 0xB5, "Num /" },
+				{ 0xB7, "Print Screen" }, { 0xC5, "Pause" }, { 0xC7, "Home" }, { 0xC8, "Up" }, { 0xC9, "Page Up" },
+				{ 0xCB, "Left" }, { 0xCD, "Right" }, { 0xCF, "End" }, { 0xD0, "Down" }, { 0xD1, "Page Down" },
+				{ 0xD2, "Insert" }, { 0xD3, "Delete" }
+			};
+			for (auto& [k, n] : fixed) names[k] = n;
+		}
+		std::string out;
+		const int   m = g_mods;
+		if (m & 2) out += "Ctrl+";
+		if (m & 4) out += "Alt+";
+		if (m & 1) out += "Shift+";
+		const int k = g_key;
+		out += (k > 0 && k < 256 && names[k]) ? std::string(names[k]) : std::format("Key {}", k);
+		return out;
+	}
 }
