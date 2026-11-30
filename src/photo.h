@@ -13,4 +13,10 @@ namespace Photo
 	// Saved in Data\SAM\SAMFx.ini.
 	void SetCopyMode(int a_mode);
 	int  CopyMode();
+	// Take Photo hotkey (works on every SAM page): DirectInput key code + modifiers (1 Shift, 2 Ctrl, 4 Alt).
+	// Default Shift+X, saved in Data\SAM\SAMFx.ini.
+	int         HotKey();
+	int         HotMods();
+	void        SetHotKey(int a_key, int a_mods);
+	std::string KeyName();  // e.g. "Shift+X"
 }
