@@ -6,6 +6,11 @@ namespace Photo
 {
 	// Hooks the game's frame presentation. Call once the renderer exists (kDataLoaded).
 	void Install();
-	// Captures the next frame as a PNG. Returns the file name, or "" if capturing is unavailable.
-	std::string Take(bool a_crop);
+	// Captures the next frame as a PNG named "Character - Place - date time.png" (parts left out when empty).
+	// Returns the file name, or "" if capturing is unavailable.
+	std::string Take(bool a_crop, const std::string& a_character, const std::string& a_place);
+	// Extra smaller copy next to each photo: 0 off, 1 Full HD (1920 wide), 2 4:5 for social media (1080x1350).
+	// Saved in Data\SAM\SAMFx.ini.
+	void SetCopyMode(int a_mode);
+	int  CopyMode();
 }
