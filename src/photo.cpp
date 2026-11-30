@@ -214,8 +214,8 @@ namespace
 		}
 		std::wstring p = a_path;
 		if (p.size() > 4) p = p.substr(0, p.size() - 4);
-		const Img small = Resized(m, x0, y0, x1, y1, tw, th);
-		if (WritePng(p + suffix, small, 0, 0, tw, th)) SKSE::log::info("Photo copy saved ({}x{})", tw, th);
+		const Img copy = Resized(m, x0, y0, x1, y1, tw, th);
+		if (WritePng(p + suffix, copy, 0, 0, tw, th)) SKSE::log::info("Photo copy saved ({}x{})", tw, th);
 		else SKSE::log::warn("Photo: could not write the copy");
 	}
 
