@@ -19,6 +19,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "enb.h"
@@ -590,7 +591,8 @@ namespace
 			RetString(p, n);
 		}
 	};
-	// EyeScreen(targetName) -> "x,y" (0..1 from the top left) of the point between the character's eyes, "" if off screen
+	// EyeScreen(targetName) -> "x1,y1,x2,y2,sep": both eyes on screen (0..1 from the top left, x1 <= x2) and their
+	// distance in screen heights; "" if the eyes are not on screen
 	class EyeScreenFn : public RE::GFxFunctionHandler
 	{
 	public:
@@ -600,22 +602,29 @@ namespace
 			auto*       ref = FindTarget(Arg(p, 0));
 			auto*       cam = WorldCamera<RE::Main>();
 			if (ref && cam) {
+				const float  s = ref->GetScale();
+				const float  a = ref->GetAngleZ();
 				RE::NiPoint3 head = ref->GetPosition();
-				head.z += 115.0f * ref->GetScale();
-				bool node = false;
+				head.z += 118.0f * s;
 				if (auto* root = ref->Get3D())
-					if (auto* h = root->GetObjectByName(RE::BSFixedString("NPC Head [Head]"))) { head = h->world.translate; node = true; }
-				if (node) {  // the head bone sits low in the skull: eyes are a little higher and in front
-					const float a = ref->GetAngleZ();
-					const float s = ref->GetScale();
-					head.x += std::sin(a) * 8.0f * s;
-					head.y += std::cos(a) * 8.0f * s;
-					head.z += 7.0f * s;
+					if (auto* h = root->GetObjectByName(RE::BSFixedString("NPC Head [Head]"))) head = h->world.translate;
+				// eyes: a little in front of the head bone, about 3.2 units to each side
+				const RE::NiPoint3 fwd{ std::sin(a), std::cos(a), 0.0f };
+				const RE::NiPoint3 right{ std::cos(a), -std::sin(a), 0.0f };
+				const RE::NiPoint3 mid = head + fwd * (7.0f * s);
+				const RE::NiPoint3 e1 = mid + right * (3.2f * s), e2 = mid - right * (3.2f * s);
+				float x1, y1, x2, y2;
+				if (Project(cam, e1, x1, y1) && Project(cam, e2, x2, y2)) {
+					y1 = 1.0f - y1;
+					y2 = 1.0f - y2;
+					if (x1 > x2) { std::swap(x1, x2); std::swap(y1, y2); }
+					// for the log only (the menu measures with the real screen shape): gap assuming 16:9
+					const float dx = (x2 - x1) * (16.0f / 9.0f), dy = y2 - y1;
+					const float sep = std::sqrt(dx * dx + dy * dy);
+					if (x1 >= 0.0f && x2 <= 1.0f && y1 >= 0.0f && y1 <= 1.0f && y2 >= 0.0f && y2 <= 1.0f)
+						out = std::format("{:.4f},{:.4f},{:.4f},{:.4f},{:.5f}", x1, y1, x2, y2, sep);
 				}
-				float x, y;
-				if (Project(cam, head, x, y) && x >= 0.0f && x <= 1.0f && y >= 0.0f && y <= 1.0f)
-					out = std::format("{:.4f},{:.4f}", x, 1.0f - y);
-				SKSE::log::info("Eyes of {}: screen {}", Arg(p, 0), out.empty() ? std::string("not visible") : out);
+				SKSE::log::info("Eyes of {}: {}", Arg(p, 0), out.empty() ? std::string("not visible") : out);
 			}
 			RetString(p, out);
 		}
@@ -643,7 +652,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.13"); }
+		void Call(Params& p) override { RetString(p, "1.14"); }
 	};
 
 	template <class T>
@@ -733,7 +742,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.13 loaded");
+	SKSE::log::info("SAMFx 1.14 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
