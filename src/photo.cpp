@@ -18,6 +18,8 @@
 #include <fstream>
 #include <cwchar>
 #include <atomic>
+#include <cmath>
+#include <iterator>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -57,6 +59,7 @@ namespace
 		});
 	}
 	bool              g_crop = false;
+	float             g_rect[4] = { -1.0f, -1.0f, -1.0f, -1.0f };  // exact crop window (screen fractions), x0 < 0 = none
 	std::wstring      g_path;
 	std::atomic<int>  g_copyMode{ 0 };  // 0 off, 1 Full HD, 2 4:5 social
 	const wchar_t*    kIni = L"Data\\SAM\\SAMFx.ini";
@@ -328,15 +331,23 @@ namespace
 
 		std::wstring path;
 		bool         crop;
+		float        rect[4];
 		{
 			std::lock_guard l(g_lock);
 			path = g_path;
 			crop = g_crop;
+			std::copy(std::begin(g_rect), std::end(g_rect), rect);
 		}
 		const int mode = g_copyMode;
-		std::thread([img = std::move(img), path, crop, mode]() {
+		std::thread([img = std::move(img), path, crop, mode, r0 = rect[0], r1 = rect[1], r2 = rect[2], r3 = rect[3]]() {
 			int x0 = 0, y0 = 0, x1 = img.w, y1 = img.h;
-			if (crop) TrimMattes(img, x0, y0, x1, y1);
+			if (r0 >= 0.0f) {  // the crop look's window, measured by the menu: frames inside it stay whole
+				x0 = std::clamp(static_cast<int>(std::ceil(r0 * img.w)), 0, img.w - 1);
+				y0 = std::clamp(static_cast<int>(std::ceil(r1 * img.h)), 0, img.h - 1);
+				x1 = std::clamp(static_cast<int>(std::floor(r2 * img.w)), x0 + 1, img.w);
+				y1 = std::clamp(static_cast<int>(std::floor(r3 * img.h)), y0 + 1, img.h);
+				crop = true;
+			} else if (crop) TrimMattes(img, x0, y0, x1, y1);
 			const bool ok = WritePng(path, img, x0, y0, x1, y1);
 			if (ok) SKSE::log::info("Photo saved ({}x{}{})", x1 - x0, y1 - y0, crop ? ", cropped" : "");
 			else SKSE::log::warn("Photo: could not write the PNG");
@@ -385,7 +396,7 @@ namespace Photo
 		SKSE::log::info("Photo: ready, photos go to {} (extra copy mode {})", Folder().string(), g_copyMode.load());
 	}
 
-	std::string Take(bool a_crop, const std::string& a_character, const std::string& a_place)
+	std::string Take(bool a_crop, const std::string& a_character, const std::string& a_place, const float* a_rect)
 	{
 		if (!g_hooked) return {};
 		std::error_code ec;
@@ -408,6 +419,7 @@ namespace Photo
 			std::lock_guard l(g_lock);
 			g_path = (dir / file).wstring();
 			g_crop = a_crop;
+			for (int i = 0; i < 4; ++i) g_rect[i] = a_rect ? a_rect[i] : -1.0f;
 		}
 		CursorVisible(false);
 		g_delay = 3;
