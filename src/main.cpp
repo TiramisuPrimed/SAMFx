@@ -181,7 +181,8 @@ namespace
 		}
 	}
 	// fills g_dof.distance (game units) and focusX/Y (0..1 from the top left); false if no character / camera
-	bool FocusOn(const std::string& a_name)
+	// the character's head: distance from the camera and spot on screen (0..1 from the top left, -1 if off screen)
+	bool HeadScreen(const std::string& a_name, float& a_dist, float& a_x, float& a_y)
 	{
 		auto* ref = FindTarget(a_name);
 		auto* cam = WorldCamera<RE::Main>();
@@ -190,14 +191,20 @@ namespace
 		head.z += 110.0f * ref->GetScale();
 		if (auto* root = ref->Get3D())
 			if (auto* h = root->GetObjectByName(RE::BSFixedString("NPC Head [Head]"))) head = h->world.translate;
-		g_dof.distance = cam->world.translate.GetDistance(head);
+		a_dist = cam->world.translate.GetDistance(head);
 		float x = -1.0f, y = -1.0f;
 		if (Project(cam, head, x, y) && x >= 0.0f && x <= 1.0f && y >= 0.0f && y <= 1.0f) {
-			g_dof.focusX = x;
-			g_dof.focusY = 1.0f - y;  // the game counts from the bottom, ENB shaders from the top
+			a_x = x;
+			a_y = 1.0f - y;  // the game counts from the bottom, screens from the top
 		} else {
-			g_dof.focusX = g_dof.focusY = -1.0f;
+			a_x = a_y = -1.0f;
 		}
+		return true;
+	}
+
+	bool FocusOn(const std::string& a_name)
+	{
+		if (!HeadScreen(a_name, g_dof.distance, g_dof.focusX, g_dof.focusY)) return false;
 		static std::string lastFocus;
 		const std::string  msg = std::format("Focus on {}: distance {:.0f}, screen {:.2f} / {:.2f}", a_name, g_dof.distance, g_dof.focusX, g_dof.focusY);
 		if (msg != lastFocus) SKSE::log::info("{}", msg);
@@ -513,7 +520,24 @@ namespace
 			}
 			std::string who = Arg(p, 1);
 			if (who == "Screen Archer Menu" || who == "undefined") who.clear();
+			if (p.argCount > 2 && p.args[2].IsBool() && p.args[2].GetBool()) {  // Pop-out Frame
+				float dist = 0.0f, hx = -1.0f, hy = -1.0f;
+				if (HeadScreen(Arg(p, 1), dist, hx, hy) && hx >= 0.0f) {
+					SKSE::log::info("Photo: Pop-out Frame, head at {:.2f} / {:.2f}, distance {:.0f}", hx, hy, dist);
+					Photo::SetPop(hx, hy, dist);
+				} else SKSE::log::warn("Photo: Pop-out Frame needs the character's head on screen - normal photo");
+			}
 			RetString(p, Photo::Take(crop, who, CurrentLocation(), hasRect ? rect : nullptr));
+		}
+	};
+	// PhotoPop() -> Pop-out Frame stage (2 = shot A taken, hide the frames and call PhotoPop(1)); PhotoPop(1) takes shot B
+	class PhotoPopFn : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& p) override
+		{
+			if (p.argCount > 0 && p.args[0].IsNumber() && p.args[0].GetNumber() > 0.5) Photo::PopShotB();
+			if (p.retVal) p.retVal->SetNumber(Photo::PopStage());
 		}
 	};
 	// PhotoCopy() -> extra copy mode (0 off, 1 Full HD, 2 4:5 social); PhotoCopy(n) sets and saves it
@@ -653,7 +677,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.21"); }
+		void Call(Params& p) override { RetString(p, "1.22"); }
 	};
 
 	// ---- Take Photo hotkey (Shift+X by default), works on every SAM page while SAM is open ----
@@ -738,12 +762,6 @@ namespace
 			RetString(p, Photo::KeyName());
 		}
 	};
-	// PhotoKeyName() -> e.g. "Shift+X"
-	class PhotoKeyNameFn : public RE::GFxFunctionHandler
-	{
-	public:
-		void Call(Params& p) override { RetString(p, Photo::KeyName()); }
-	};
 
 	template <class T>
 	void Add(RE::GFxMovieView* a_view, RE::GFxValue* a_obj, const char* a_name)
@@ -782,8 +800,8 @@ namespace
 		Add<EyeScreenFn>(a_movie, &obj, "EyeScreen");
 		Add<FocusPointFn>(a_movie, &obj, "FocusPoint");
 		Add<LocationNameFn>(a_movie, &obj, "LocationName");
+		Add<PhotoPopFn>(a_movie, &obj, "PhotoPop");
 		Add<PhotoKeyLearnFn>(a_movie, &obj, "PhotoKeyLearn");
-		Add<PhotoKeyNameFn>(a_movie, &obj, "PhotoKeyName");
 		Add<VersionFn>(a_movie, &obj, "Version");
 		global.SetMember("SAMFx", obj);
 	}
@@ -830,7 +848,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.21 loaded");
+	SKSE::log::info("SAMFx 1.22 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
