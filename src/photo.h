@@ -1,4 +1,6 @@
 #pragma once
+#include <utility>
+#include <vector>
 #include <string>
 
 // Take Photo (see photo.cpp)
@@ -22,7 +24,7 @@ namespace Photo
 	std::string KeyName();  // e.g. "Shift+X"
 	// Pop-out Frame: call SetPop (head on screen 0..1 from the top left, distance) right before Take.
 	// Take then grabs shot A + depth; PopStage() becomes 2; the menu hides its frames and calls PopShotB().
-	void SetPop(float a_x, float a_y, float a_dist);
+	void SetPop(float a_x, float a_y, float a_dist, float a_far, std::vector<std::pair<float, float>> a_pts);
 	int  PopStage();
 	void PopShotB();
 	void SetPopDepth(int a_units);
