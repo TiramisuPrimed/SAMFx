@@ -339,7 +339,7 @@ namespace
 			std::copy(std::begin(g_rect), std::end(g_rect), rect);
 		}
 		const int mode = g_copyMode;
-		std::thread([img = std::move(img), path, crop, mode, r0 = rect[0], r1 = rect[1], r2 = rect[2], r3 = rect[3]]() {
+		std::thread([img = std::move(img), path, crop, mode, r0 = rect[0], r1 = rect[1], r2 = rect[2], r3 = rect[3]]() mutable {
 			int x0 = 0, y0 = 0, x1 = img.w, y1 = img.h;
 			if (r0 >= 0.0f) {  // the crop look's window, measured by the menu: frames inside it stay whole
 				x0 = std::clamp(static_cast<int>(std::ceil(r0 * img.w)), 0, img.w - 1);
