@@ -14,6 +14,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -220,20 +221,38 @@ namespace
 		g_pending = true;
 	}
 
-	// ---- depth of field (Kitsuune "Advanced Depth of Field" style presets) ----
+	// ---- depth of field: knows the setting names of the common ENB depth of field shaders ----
 	const char* kDofCat = "ENBDEPTHOFFIELD.FX";
-	const char* kFocusType = "|- Focus Type (1-Auto, 2-Mouse, 3-Manual)";
-	const char* kFocusDepth = "|- Manual Focus Depth";
-	const char* kMaxSize = "|- Bokeh - Shape Max Size";
-	const char* kFarCurve = "|- DOF - Far Blur Curve";
-	const char* kAfX = "|- Autofocus Sample CenterX";
-	const char* kAfY = "|- Autofocus Sample CenterY";
-	const char* kAfR = "|- Autofocus Sample Radius";
+	enum class Role { FocusType, AutoBool, FocusDepth, MaxSize, FarCurve, AfX, AfY, AfR };
+	struct DofShader
+	{
+		const char*                                 name;
+		std::vector<std::pair<Role, const char*>>   keys;
+		bool                                        martyCenter;  // Marty's autofocus centre: screen = 0.5 + (c - 0.5) / 2
+		bool                                        curveUp;      // bigger far curve = more stays sharp
+	};
+	const std::vector<DofShader> kShaders = {
+		{ "Kitsuune Advanced DOF",
+			{ { Role::FocusType, "|- Focus Type (1-Auto, 2-Mouse, 3-Manual)" }, { Role::FocusDepth, "|- Manual Focus Depth" },
+				{ Role::MaxSize, "|- Bokeh - Shape Max Size" }, { Role::FarCurve, "|- DOF - Far Blur Curve" },
+				{ Role::AfX, "|- Autofocus Sample CenterX" }, { Role::AfY, "|- Autofocus Sample CenterY" },
+				{ Role::AfR, "|- Autofocus Sample Radius" } },
+			false, false },
+		{ "Marty McFly ADOF",
+			{ { Role::AutoBool, "DOF: Enable Autofocus" }, { Role::FocusDepth, "DOF: Manual focus depth" },
+				{ Role::MaxSize, "DOF: Bokeh shape max size" }, { Role::FarCurve, "DOF: Far blur curve" },
+				{ Role::AfX, "DOF: Autofocus sample centerX" }, { Role::AfY, "DOF: Autofocus sample centerY" },
+				{ Role::AfR, "DOF: Autofocus sample radius" } },
+			true, true },
+	};
+	const DofShader* g_shader = nullptr;
+	bool             g_dofMissing = false;  // no known shader found (checked once until Reset)
 	struct RawSet
 	{
 		std::string  key;
 		ENBParameter val;
 		std::string  cat = kDofCat;  // shader category, or an enbseries.ini section
+		Role         role = Role::FocusType;
 	};
 	const char* kEffectCat = "EFFECT";
 	const char* kEnableDof = "EnableDepthOfField";
@@ -256,7 +275,10 @@ namespace
 	ENBParameter Like(const ENBParameter& a_orig, float a_v)  // same type as the preset's parameter
 	{
 		ENBParameter p = a_orig;
-		if (p.Type == ENBParam_INT || p.Type == ENBParam_HEX) {
+		if (p.Type == ENBParam_BOOL) {
+			std::memset(p.Data, 0, sizeof(p.Data));
+			p.Data[0] = a_v > 0.5f ? 1 : 0;
+		} else if (p.Type == ENBParam_INT || p.Type == ENBParam_HEX) {
 			int i = static_cast<int>(a_v + 0.5f);
 			std::memcpy(p.Data, &i, 4);
 		} else {
@@ -268,6 +290,7 @@ namespace
 	}
 	float AsFloat(const ENBParameter& a_p)
 	{
+		if (a_p.Type == ENBParam_BOOL) return a_p.Data[0] ? 1.0f : 0.0f;
 		if (a_p.Type == ENBParam_INT || a_p.Type == ENBParam_HEX) { int i; std::memcpy(&i, a_p.Data, 4); return static_cast<float>(i); }
 		float f;
 		std::memcpy(&f, a_p.Data, 4);
@@ -323,13 +346,28 @@ namespace Enb
 		if (!Load()) return false;
 		std::lock_guard l(g_lock);
 		if (!g_dofChanged) {  // remember the preset's own values first
+			if (g_dofMissing) return false;
 			g_dofOrig.clear();
-			for (const char* k : { kFocusType, kFocusDepth, kMaxSize, kFarCurve, kAfX, kAfY, kAfR }) {
-				ENBParameter p;
-				if (GetRaw(k, p)) g_dofOrig.push_back({ k, p });
-				else SKSE::log::warn("ENB: depth of field parameter not found: {}", k);
+			g_shader = nullptr;
+			for (auto& sh : kShaders) {
+				std::vector<RawSet> found;
+				for (auto& [role, k] : sh.keys) {
+					ENBParameter p;
+					if (GetRaw(k, p)) found.push_back({ k, p, kDofCat, role });
+				}
+				if (found.size() >= 4) {
+					g_shader = &sh;
+					g_dofOrig = std::move(found);
+					break;
+				}
 			}
-			if (g_dofOrig.empty()) return false;
+			if (!g_shader) {
+				g_dofMissing = true;
+				SKSE::log::warn("ENB: this ENB's depth of field shader is not one SAMFx knows (Kitsuune ADOF, Marty McFly ADOF)."
+								" Send SAMFx.log and enbseries\\enbdepthoffield.fx.ini to the mod author.");
+				return false;
+			}
+			SKSE::log::info("ENB: depth of field shader: {} ({} settings)", g_shader->name, g_dofOrig.size());
 			ENBParameter en;  // ENB's own "EnableDepthOfField" switch in enbseries.ini
 			if (GetRaw(kEnableDof, en, kEffectCat)) {
 				g_dofOrig.push_back({ kEnableDof, en, kEffectCat });
@@ -337,6 +375,18 @@ namespace Enb
 			} else SKSE::log::warn("ENB: EnableDepthOfField not readable");
 			for (auto& o : g_dofOrig) SKSE::log::info("ENB: preset {} = {:.3f} (type {})", o.key, AsFloat(o.val), static_cast<unsigned long>(o.val.Type));
 		}
+		// where autofocus should look; Marty's shader reaches only the middle half of the screen
+		bool  af = a_fx >= 0.0f && a_fy >= 0.0f;
+		float cx = a_fx, cy = a_fy;
+		if (af && g_shader->martyCenter) {
+			cx = 2.0f * a_fx - 0.5f;
+			cy = 2.0f * a_fy - 0.5f;
+			if (cx < 0.0f || cx > 1.0f || cy < 0.0f || cy > 1.0f) af = false;  // too close to the edge: manual focus
+		}
+		const bool hasAuto = std::any_of(g_dofOrig.begin(), g_dofOrig.end(), [](const RawSet& r) {
+			return r.cat == kDofCat && (r.role == Role::FocusType || r.role == Role::AutoBool);
+		});
+		if (!hasAuto) af = false;
 		g_dofPending.clear();
 		for (auto& o : g_dofOrig) {
 			if (o.key == kEnableDof) {
@@ -347,15 +397,25 @@ namespace Enb
 				continue;
 			}
 			float v = AsFloat(o.val);
-			const bool af = a_fx >= 0.0f && a_fy >= 0.0f;  // autofocus on the character's head
-			if (o.key == kFocusType) v = af ? 1.0f : 3.0f;
-			else if (o.key == kAfX) { if (af) v = a_fx; }
-			else if (o.key == kAfY) { if (af) v = a_fy; }
-			else if (o.key == kAfR) { if (af) v = 0.02f; }
-			else if (o.key == kFocusDepth) v = std::clamp(a_distance / 10000.0f, 0.001f, 1.0f);
-			else if (o.key == kMaxSize) v = v * (a_strength / 0.6f);                     // 60 = preset's own blur
-			else if (o.key == kFarCurve) v = v * std::clamp(600.0f / (std::max)(a_range, 50.0f), 0.25f, 4.0f);
-			g_dofPending.push_back({ o.key, Like(o.val, v), o.cat });
+			const float rf = std::clamp((std::max)(a_range, 50.0f) / 600.0f, 0.25f, 4.0f);  // 600 = preset's own range
+			switch (o.role) {
+			case Role::FocusType:  v = af ? 1.0f : 3.0f; break;
+			case Role::AutoBool:   v = af ? 1.0f : 0.0f; break;
+			case Role::AfX:        if (af) v = cx; break;
+			case Role::AfY:        if (af) v = cy; break;
+			case Role::AfR:        if (af) v = 0.02f; break;
+			case Role::FocusDepth: v = std::clamp(a_distance / 10000.0f, 0.001f, 1.0f); break;
+			case Role::MaxSize:    v = v * (a_strength / 0.6f); break;  // 60 = preset's own blur
+			case Role::FarCurve:   v = g_shader->curveUp ? v * std::sqrt(rf) : v / rf; break;
+			}
+			g_dofPending.push_back({ o.key, Like(o.val, v), o.cat, o.role });
+		}
+		{
+			static std::string last;
+			std::string         msg = std::format("ENB: depth of field {} (strength {:.2f}, distance {:.0f}, range {:.0f})",
+						af ? "autofocus on the target" : "manual focus", a_strength, a_distance, a_range);
+			if (msg != last) SKSE::log::info("{}", msg);
+			last = std::move(msg);
 		}
 		g_dofChanged = true;
 		return true;
@@ -367,6 +427,7 @@ namespace Enb
 		std::lock_guard l(g_lock);
 		g_dofPending = g_dofOrig;
 		g_dofChanged = false;
+		g_dofMissing = false;
 		SKSE::log::info("ENB: depth of field restored");
 	}
 
