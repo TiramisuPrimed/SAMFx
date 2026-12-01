@@ -49,6 +49,12 @@ namespace
 	std::atomic<bool> g_pending{ false };
 	std::atomic<int>  g_delay{ 0 };  // frames to wait (cursor hidden first)
 
+	// ---- Pop-out Frame: shot A (with frames) + depth, shot B (frames hidden), character pixels taken from B ----
+	std::atomic<int> g_popStage{ 0 };  // 0 off, 1 waiting for A, 2 A taken (menu hides frames), 3 waiting for B
+	std::atomic<int> g_popWait{ 0 };   // frames spent in stage 2 (safety: give up and save A)
+	float            g_popX = -1.0f, g_popY = -1.0f, g_popDist = 0.0f;  // head on screen (0..1, top left) and distance
+	std::atomic<int> g_popDepth{ 60 };  // how far behind the head still counts as the character (game units)
+
 	void CursorVisible(bool a_on)
 	{
 		SKSE::GetTaskInterface()->AddUITask([a_on] {
@@ -250,6 +256,126 @@ namespace
 		else SKSE::log::warn("Photo: could not write the copy");
 	}
 
+	// the game's main depth buffer (member names differ between CommonLib versions)
+	template <class R>
+	ID3D11Texture2D* DepthTex(R* a_r, int a_i)
+	{
+		if constexpr (requires { a_r->GetDepthStencilData().depthStencils[0].texture; })
+			return reinterpret_cast<ID3D11Texture2D*>(a_r->GetDepthStencilData().depthStencils[a_i].texture);
+		else if constexpr (requires { R::GetDepthStencilData().depthStencils[0].texture; })
+			return reinterpret_cast<ID3D11Texture2D*>(R::GetDepthStencilData().depthStencils[a_i].texture);
+		else if constexpr (requires { a_r->GetRuntimeData().depthStencils[0].texture; })
+			return reinterpret_cast<ID3D11Texture2D*>(a_r->GetRuntimeData().depthStencils[a_i].texture);
+		else if constexpr (requires { a_r->data.depthStencils[0].texture; })
+			return reinterpret_cast<ID3D11Texture2D*>(a_r->data.depthStencils[a_i].texture);
+		else
+			return nullptr;
+	}
+
+	// "closeness" per pixel (0 = sky / far away, bigger = nearer); empty if the depth buffer can't be read
+	std::vector<float> ReadDepth(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, int a_w, int a_h)
+	{
+		std::vector<float> out;
+		auto*              r = RE::BSGraphics::Renderer::GetSingleton();
+		if (!r) return out;
+		for (int i = 0; i < 2 && out.empty(); ++i) {  // main depth, then its copy
+			ID3D11Texture2D* tex = DepthTex(r, i);
+			if (!tex) continue;
+			D3D11_TEXTURE2D_DESC d{};
+			tex->GetDesc(&d);
+			if (d.SampleDesc.Count > 1 || static_cast<int>(d.Width) < a_w / 2 || static_cast<int>(d.Height) < a_h / 2) {
+				SKSE::log::info("Photo: depth target {} not usable ({}x{}, {} samples)", i, d.Width, d.Height, d.SampleDesc.Count);
+				continue;
+			}
+			D3D11_TEXTURE2D_DESC sd = d;
+			sd.Usage = D3D11_USAGE_STAGING;
+			sd.BindFlags = 0;
+			sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+			sd.MiscFlags = 0;
+			sd.MipLevels = 1;
+			sd.ArraySize = 1;
+			ID3D11Texture2D* st = nullptr;
+			if (FAILED(a_dev->CreateTexture2D(&sd, nullptr, &st))) continue;
+			a_ctx->CopySubresourceRegion(st, 0, 0, 0, 0, tex, 0, nullptr);
+			D3D11_MAPPED_SUBRESOURCE m{};
+			if (SUCCEEDED(a_ctx->Map(st, 0, D3D11_MAP_READ, 0, &m))) {
+				const DXGI_FORMAT f = d.Format;
+				const int         bpp = (f == DXGI_FORMAT_R32G8X24_TYPELESS || f == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) ? 8 :
+				                        (f == DXGI_FORMAT_R16_TYPELESS || f == DXGI_FORMAT_D16_UNORM) ? 2 : 4;
+				const bool        d24 = f == DXGI_FORMAT_R24G8_TYPELESS || f == DXGI_FORMAT_D24_UNORM_S8_UINT;
+				const bool        d16 = bpp == 2;
+				const int         dw = static_cast<int>(d.Width), dh = static_cast<int>(d.Height);
+				std::vector<float> raw(static_cast<std::size_t>(a_w) * a_h);
+				for (int y = 0; y < a_h; ++y) {
+					const int  sy = (std::min)(dh - 1, y * dh / a_h);
+					const auto* row = static_cast<const std::uint8_t*>(m.pData) + static_cast<std::size_t>(sy) * m.RowPitch;
+					for (int x = 0; x < a_w; ++x) {
+						const std::uint8_t* q = row + static_cast<std::size_t>((std::min)(dw - 1, x * dw / a_w)) * bpp;
+						float v;
+						if (d24) { std::uint32_t u; std::memcpy(&u, q, 4); v = (u & 0xFFFFFF) / 16777215.0f; }
+						else if (d16) { std::uint16_t u; std::memcpy(&u, q, 2); v = u / 65535.0f; }
+						else std::memcpy(&v, q, 4);
+						raw[static_cast<std::size_t>(y) * a_w + x] = v;
+					}
+				}
+				a_ctx->Unmap(st, 0);
+				// normal depth: far = 1, reversed: far = 0. Compare the screen corners with the middle to tell which.
+				double edge = 0, mid = 0;
+				for (int k = 0; k < 4; ++k) edge += raw[static_cast<std::size_t>((k / 2) * (a_h - 1)) * a_w + (k % 2) * (a_w - 1)];
+				mid = raw[static_cast<std::size_t>(a_h / 2) * a_w + a_w / 2];
+				const bool reversed = edge / 4 < mid;
+				out.resize(raw.size());
+				for (std::size_t k = 0; k < raw.size(); ++k) out[k] = reversed ? raw[k] : 1.0f - raw[k];
+				SKSE::log::info("Photo: depth buffer {} read ({}x{}, format {}{})", i, dw, dh, static_cast<int>(f), reversed ? ", reversed" : "");
+			}
+			st->Release();
+		}
+		if (out.empty()) SKSE::log::warn("Photo: depth buffer not readable - Pop-out Frame skipped");
+		return out;
+	}
+
+	Img              g_popA;     // shot A, kept until shot B arrives
+	std::vector<float> g_popC;   // its closeness
+
+	// character pixels (depth near the head or nearer) from B, the rest from A; 1-pixel soft edge
+	void PopComposite(Img& a_b)
+	{
+		const Img& a = g_popA;
+		if (g_popC.empty() || a.w != a_b.w || a.h != a_b.h || g_popX < 0.0f) {
+			SKSE::log::warn("Photo: Pop-out Frame skipped (no depth or no character on screen)");
+			a_b = a;
+			return;
+		}
+		const int w = a.w, h = a.h;
+		const int hx = std::clamp(int(g_popX * w), 0, w - 1), hy = std::clamp(int(g_popY * h), 0, h - 1);
+		float     head = 0.0f;  // nearest surface around the head = the face
+		const int rad = (std::max)(4, w / 300);
+		for (int y = (std::max)(0, hy - rad); y <= (std::min)(h - 1, hy + rad); ++y)
+			for (int x = (std::max)(0, hx - rad); x <= (std::min)(w - 1, hx + rad); ++x) head = (std::max)(head, g_popC[static_cast<std::size_t>(y) * w + x]);
+		if (head <= 0.0f) {
+			SKSE::log::warn("Photo: Pop-out Frame skipped (head not found in the depth buffer)");
+			a_b = a;
+			return;
+		}
+		// closeness ~ 1 / distance, so "up to popDepth behind the head" is head / (1 + popDepth / distance)
+		const float th = head / (1.0f + g_popDepth / (std::max)(g_popDist, 30.0f));
+		std::vector<std::uint8_t> mask(static_cast<std::size_t>(w) * h);
+		std::size_t               n = 0;
+		for (std::size_t k = 0; k < mask.size(); ++k) n += (mask[k] = g_popC[k] >= th ? 1 : 0);
+		Img out = a;
+		for (int y = 0; y < h; ++y)
+			for (int x = 0; x < w; ++x) {
+				int c = 0, t = 0;
+				for (int yy = (std::max)(0, y - 1); yy <= (std::min)(h - 1, y + 1); ++yy)
+					for (int xx = (std::max)(0, x - 1); xx <= (std::min)(w - 1, x + 1); ++xx, ++t) c += mask[static_cast<std::size_t>(yy) * w + xx];
+				if (!c) continue;
+				const std::size_t i = (static_cast<std::size_t>(y) * w + x) * 3;
+				for (int ch = 0; ch < 3; ++ch) out.bgr[i + ch] = static_cast<std::uint8_t>((a.bgr[i + ch] * (t - c) + a_b.bgr[i + ch] * c) / t);
+			}
+		SKSE::log::info("Photo: Pop-out Frame ({:.1f}% of the picture is the character)", 100.0 * n / mask.size());
+		a_b = std::move(out);
+	}
+
 	// ---- read the back buffer (render thread), then crop + encode on a worker thread ----
 	void Capture(IDXGISwapChain* a_sc)
 	{
@@ -323,11 +449,29 @@ namespace
 			}
 			stage->Release();
 		}
+		std::vector<float> depth;
+		if (ok && g_popStage == 1) depth = ReadDepth(dev, ctx, img.w, img.h);
 		if (resolved) resolved->Release();
 		ctx->Release();
 		dev->Release();
 		back->Release();
-		if (!ok) return;
+		if (!ok) {
+			g_popStage = 0;
+			return;
+		}
+		if (g_popStage == 1) {  // shot A: keep it, the menu now hides the frames and asks for shot B
+			g_popA = std::move(img);
+			g_popC = std::move(depth);
+			g_popWait = 0;
+			g_popStage = 2;
+			return;
+		}
+		if (g_popStage == 3) {
+			PopComposite(img);
+			g_popStage = 0;
+			g_popA = {};
+			g_popC.clear();
+		}
 
 		std::wstring path;
 		bool         crop;
@@ -360,7 +504,13 @@ namespace
 		if (g_pending && --g_delay <= 0) {
 			g_pending = false;
 			Capture(a_sc);
-			CursorVisible(true);
+			if (g_popStage != 2) CursorVisible(true);
+		} else if (g_popStage == 2 && ++g_popWait > 120) {  // the menu never asked for shot B: save shot A as it is
+			SKSE::log::warn("Photo: Pop-out Frame timed out, saving the normal photo");
+			g_popC.clear();  // no depth: the composite keeps shot A
+			g_popStage = 3;
+			g_delay = 1;
+			g_pending = true;
 		}
 		return g_origPresent(a_sc, a_sync, a_flags);
 	}
@@ -426,6 +576,23 @@ namespace Photo
 		g_pending = true;
 		return Narrow(file);
 	}
+
+	void SetPop(float a_x, float a_y, float a_dist)
+	{
+		g_popX = a_x;
+		g_popY = a_y;
+		g_popDist = a_dist;
+		g_popStage = 1;
+	}
+	int  PopStage() { return g_popStage; }
+	void PopShotB()
+	{
+		if (g_popStage != 2) return;
+		g_popStage = 3;
+		g_delay = 2;
+		g_pending = true;
+	}
+	void SetPopDepth(int a_units) { g_popDepth = std::clamp(a_units, 10, 400); }
 
 	void SetCopyMode(int a_mode)
 	{
