@@ -53,7 +53,9 @@ namespace
 	std::atomic<int> g_popStage{ 0 };  // 0 off, 1 waiting for A, 2 A taken (menu hides frames), 3 waiting for B
 	std::atomic<int> g_popWait{ 0 };   // frames spent in stage 2 (safety: give up and save A)
 	float            g_popX = -1.0f, g_popY = -1.0f, g_popDist = 0.0f;  // head on screen (0..1, top left) and distance
-	std::atomic<int> g_popDepth{ 60 };  // how far behind the head still counts as the character (game units)
+	float            g_popFar = 0.0f;                                     // farthest skeleton bone from the camera
+	std::vector<std::pair<float, float>> g_popPts;                        // skeleton bones on screen: seeds for the fill
+	std::atomic<int> g_popDepth{ 30 };  // how far behind the farthest bone still counts as the character (game units)
 
 	void CursorVisible(bool a_on)
 	{
@@ -357,11 +359,33 @@ namespace
 			a_b = a;
 			return;
 		}
-		// closeness ~ 1 / distance, so "up to popDepth behind the head" is head / (1 + popDepth / distance)
-		const float th = head / (1.0f + g_popDepth / (std::max)(g_popDist, 30.0f));
-		std::vector<std::uint8_t> mask(static_cast<std::size_t>(w) * h);
-		std::size_t               n = 0;
-		for (std::size_t k = 0; k < mask.size(); ++k) n += (mask[k] = g_popC[k] >= th ? 1 : 0);
+		// closeness ~ 1 / distance: everything up to popDepth behind the farthest bone (or nearer) may be the character
+		const float far = (std::max)(g_popFar, g_popDist);
+		const float th = head * g_popDist / (far + static_cast<float>(g_popDepth));
+		std::vector<std::uint8_t> pass(static_cast<std::size_t>(w) * h);
+		for (std::size_t k = 0; k < pass.size(); ++k) pass[k] = g_popC[k] >= th ? 1 : 0;
+		// ...but only what is connected on screen to the skeleton: walls or pillars beside the character stay out
+		std::vector<std::uint8_t> mask(pass.size(), 0);
+		std::vector<int>          stack;
+		auto                      seed = [&](int x, int y) {
+			if (x < 0 || y < 0 || x >= w || y >= h) return;
+			const std::size_t k = static_cast<std::size_t>(y) * w + x;
+			if (pass[k] && !mask[k]) { mask[k] = 1; stack.push_back(static_cast<int>(k)); }
+		};
+		for (auto& [px, py] : g_popPts) {
+			const int cx = int(px * w), cy = int(py * h);
+			for (int dy = -3; dy <= 3; ++dy)
+				for (int dx = -3; dx <= 3; ++dx) seed(cx + dx, cy + dy);
+		}
+		seed(hx, hy);
+		while (!stack.empty()) {
+			const int k = stack.back();
+			stack.pop_back();
+			const int x = k % w, y = k / w;
+			seed(x - 1, y); seed(x + 1, y); seed(x, y - 1); seed(x, y + 1);
+		}
+		std::size_t n = 0;
+		for (auto v : mask) n += v;
 		Img out = a;
 		for (int y = 0; y < h; ++y)
 			for (int x = 0; x < w; ++x) {
@@ -372,7 +396,7 @@ namespace
 				const std::size_t i = (static_cast<std::size_t>(y) * w + x) * 3;
 				for (int ch = 0; ch < 3; ++ch) out.bgr[i + ch] = static_cast<std::uint8_t>((a.bgr[i + ch] * (t - c) + a_b.bgr[i + ch] * c) / t);
 			}
-		SKSE::log::info("Photo: Pop-out Frame ({:.1f}% of the picture is the character)", 100.0 * n / mask.size());
+		SKSE::log::info("Photo: character found ({:.1f}% of the picture)", 100.0 * n / mask.size());
 		a_b = std::move(out);
 	}
 
@@ -578,11 +602,13 @@ namespace Photo
 		return Narrow(file);
 	}
 
-	void SetPop(float a_x, float a_y, float a_dist)
+	void SetPop(float a_x, float a_y, float a_dist, float a_far, std::vector<std::pair<float, float>> a_pts)
 	{
 		g_popX = a_x;
 		g_popY = a_y;
 		g_popDist = a_dist;
+		g_popFar = a_far;
+		g_popPts = std::move(a_pts);
 		g_popStage = 1;
 	}
 	int  PopStage() { return g_popStage; }
