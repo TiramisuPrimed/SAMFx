@@ -501,6 +501,7 @@ namespace
 
 	HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* a_sc, UINT a_sync, UINT a_flags)
 	{
+		if (g_pending || g_popStage != 0) CursorVisible(false);  // SAM can bring the cursor back while we wait
 		if (g_pending && --g_delay <= 0) {
 			g_pending = false;
 			Capture(a_sc);
