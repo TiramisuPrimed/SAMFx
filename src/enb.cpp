@@ -223,7 +223,7 @@ namespace
 
 	// ---- depth of field: knows the setting names of the common ENB depth of field shaders ----
 	const char* kDofCat = "ENBDEPTHOFFIELD.FX";
-	enum class Role { FocusType, AutoBool, FocusDepth, MaxSize, FarCurve, AfX, AfY, AfR };
+	enum class Role { FocusType, AutoBool, FocusDepth, MaxSize, FarCurve, AfX, AfY, AfR, Hyper };
 	struct DofShader
 	{
 		const char*                                 name;
@@ -242,7 +242,7 @@ namespace
 			{ { Role::AutoBool, "DOF: Enable Autofocus" }, { Role::FocusDepth, "DOF: Manual focus depth" },
 				{ Role::MaxSize, "DOF: Bokeh shape max size" }, { Role::FarCurve, "DOF: Far blur curve" },
 				{ Role::AfX, "DOF: Autofocus sample centerX" }, { Role::AfY, "DOF: Autofocus sample centerY" },
-				{ Role::AfR, "DOF: Autofocus sample radius" } },
+				{ Role::AfR, "DOF: Autofocus sample radius" }, { Role::Hyper, "DOF: Hyperfocal depth distance" } },
 			true, true },
 	};
 	const DofShader* g_shader = nullptr;
@@ -404,9 +404,17 @@ namespace Enb
 			case Role::AfX:        if (af) v = cx; break;
 			case Role::AfY:        if (af) v = cy; break;
 			case Role::AfR:        if (af) v = 0.02f; break;
-			case Role::FocusDepth: v = std::clamp(a_distance / 10000.0f, 0.001f, 1.0f); break;
+			case Role::Hyper:      v = 1.0f; break;  // no cap: blur keeps growing with distance (restored on Off)
+			case Role::FocusDepth: v = std::clamp(a_distance / (g_shader->curveUp ? 45000.0f : 10000.0f), 0.0001f, 1.0f); break;
 			case Role::MaxSize:    v = v * (a_strength / 0.6f); break;  // 60 = preset's own blur
-			case Role::FarCurve:   v = g_shader->curveUp ? v * std::sqrt(rf) : v / rf; break;
+			case Role::FarCurve:
+				if (g_shader->curveUp) {
+					// Marty: blur is full where depth = focus * 2^(curve^2). Make that "focus + range" in game units,
+					// so Range means the same thing at every distance (the preset's own curve is far too gentle up close).
+					const float d = (std::max)(a_distance, 30.0f);
+					v = std::clamp(std::sqrt(std::log2(1.0f + (std::max)(a_range, 1.0f) / d)), 0.05f, 20.0f);
+				} else v = v / rf;
+				break;
 			}
 			g_dofPending.push_back({ o.key, Like(o.val, v), o.cat, o.role });
 		}
@@ -414,7 +422,11 @@ namespace Enb
 			static std::string last;
 			std::string         msg = std::format("ENB: depth of field {} (strength {:.2f}, distance {:.0f}, range {:.0f})",
 						af ? "autofocus on the target" : "manual focus", a_strength, a_distance, a_range);
-			if (msg != last) SKSE::log::info("{}", msg);
+			if (msg != last) {
+				SKSE::log::info("{}", msg);
+				for (auto& q : g_dofPending)
+					if (q.cat == kDofCat) SKSE::log::info("ENB:   {} -> {:.4f}", q.key, AsFloat(q.val));
+			}
 			last = std::move(msg);
 		}
 		g_dofChanged = true;
