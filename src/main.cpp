@@ -9,6 +9,7 @@
 #include <spdlog/sinks/basic_file_sink.h>
 
 #include <algorithm>
+#include <functional>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -200,6 +201,30 @@ namespace
 			a_x = a_y = -1.0f;
 		}
 		return true;
+	}
+
+	// skeleton bones on screen (0..1 from the top left) and the farthest bone's distance - for Pop-out / Backdrop
+	bool SkeletonScreen(const std::string& a_name, std::vector<std::pair<float, float>>& a_pts, float& a_far)
+	{
+		auto* ref = FindTarget(a_name);
+		auto* cam = WorldCamera<RE::Main>();
+		if (!ref || !cam || !ref->Get3D()) return false;
+		a_pts.clear();
+		a_far = 0.0f;
+		std::function<void(RE::NiAVObject*, int)> walk = [&](RE::NiAVObject* a_o, int a_depth) {
+			if (!a_o || a_depth > 64) return;
+			const char* nm = a_o->name.c_str();
+			if (nm && std::strncmp(nm, "NPC ", 4) == 0) {
+				const RE::NiPoint3 w = a_o->world.translate;
+				a_far = (std::max)(a_far, cam->world.translate.GetDistance(w));
+				float x = -1.0f, y = -1.0f;
+				if (Project(cam, w, x, y) && x >= 0.0f && x <= 1.0f && y >= 0.0f && y <= 1.0f) a_pts.emplace_back(x, 1.0f - y);
+			}
+			if (auto* n = a_o->AsNode())
+				for (auto& c : n->GetChildren()) walk(c.get(), a_depth + 1);
+		};
+		walk(ref->Get3D(), 0);
+		return !a_pts.empty();
 	}
 
 	bool FocusOn(const std::string& a_name)
@@ -522,9 +547,12 @@ namespace
 			if (who == "Screen Archer Menu" || who == "undefined") who.clear();
 			if (p.argCount > 2 && p.args[2].IsBool() && p.args[2].GetBool()) {  // Pop-out Frame
 				float dist = 0.0f, hx = -1.0f, hy = -1.0f;
-				if (HeadScreen(Arg(p, 1), dist, hx, hy) && hx >= 0.0f) {
-					SKSE::log::info("Photo: Pop-out Frame, head at {:.2f} / {:.2f}, distance {:.0f}", hx, hy, dist);
-					Photo::SetPop(hx, hy, dist);
+				std::vector<std::pair<float, float>> pts;
+				float                                far = 0.0f;
+				if (HeadScreen(Arg(p, 1), dist, hx, hy) && hx >= 0.0f && SkeletonScreen(Arg(p, 1), pts, far)) {
+					SKSE::log::info("Photo: two shots, head at {:.2f} / {:.2f}, distance {:.0f}, farthest bone {:.0f}, {} bones on screen",
+						hx, hy, dist, far, pts.size());
+					Photo::SetPop(hx, hy, dist, far, std::move(pts));
 				} else SKSE::log::warn("Photo: Pop-out Frame needs the character's head on screen - normal photo");
 			}
 			RetString(p, Photo::Take(crop, who, CurrentLocation(), hasRect ? rect : nullptr));
@@ -677,7 +705,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.23"); }
+		void Call(Params& p) override { RetString(p, "1.24"); }
 	};
 
 	// ---- Take Photo hotkey (Shift+X by default), works on every SAM page while SAM is open ----
@@ -848,7 +876,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.23 loaded");
+	SKSE::log::info("SAMFx 1.24 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
