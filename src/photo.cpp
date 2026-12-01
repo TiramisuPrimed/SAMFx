@@ -63,7 +63,10 @@ namespace
 			auto* ui = RE::UI::GetSingleton();
 			if (!ui) return;
 			auto menu = ui->GetMenu(RE::BSFixedString("Cursor Menu"));
-			if (menu && menu->uiMovie) menu->uiMovie->SetVisible(a_on);
+			if (!menu || !menu->uiMovie) return;
+			menu->uiMovie->SetVisible(a_on);
+			// the game shows the cursor again when the mouse moves; a transparent cursor stays out of the photo anyway
+			menu->uiMovie->SetVariable("_root._alpha", RE::GFxValue(a_on ? 100.0 : 0.0));
 		});
 	}
 	bool              g_crop = false;
