@@ -360,8 +360,8 @@ namespace
 			return;
 		}
 		// closeness ~ 1 / distance: everything up to popDepth behind the farthest bone (or nearer) may be the character
-		const float far = (std::max)(g_popFar, g_popDist);
-		const float th = head * g_popDist / (far + static_cast<float>(g_popDepth));
+		const float farBone = (std::max)(g_popFar, g_popDist);
+		const float th = head * g_popDist / (farBone + static_cast<float>(g_popDepth));
 		std::vector<std::uint8_t> pass(static_cast<std::size_t>(w) * h);
 		for (std::size_t k = 0; k < pass.size(); ++k) pass[k] = g_popC[k] >= th ? 1 : 0;
 		// ...but only what is connected on screen to the skeleton: walls or pillars beside the character stay out

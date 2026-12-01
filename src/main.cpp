@@ -548,11 +548,11 @@ namespace
 			if (p.argCount > 2 && p.args[2].IsBool() && p.args[2].GetBool()) {  // Pop-out Frame
 				float dist = 0.0f, hx = -1.0f, hy = -1.0f;
 				std::vector<std::pair<float, float>> pts;
-				float                                far = 0.0f;
-				if (HeadScreen(Arg(p, 1), dist, hx, hy) && hx >= 0.0f && SkeletonScreen(Arg(p, 1), pts, far)) {
+				float                                farBone = 0.0f;
+				if (HeadScreen(Arg(p, 1), dist, hx, hy) && hx >= 0.0f && SkeletonScreen(Arg(p, 1), pts, farBone)) {
 					SKSE::log::info("Photo: two shots, head at {:.2f} / {:.2f}, distance {:.0f}, farthest bone {:.0f}, {} bones on screen",
-						hx, hy, dist, far, pts.size());
-					Photo::SetPop(hx, hy, dist, far, std::move(pts));
+						hx, hy, dist, farBone, pts.size());
+					Photo::SetPop(hx, hy, dist, farBone, std::move(pts));
 				} else SKSE::log::warn("Photo: Pop-out Frame needs the character's head on screen - normal photo");
 			}
 			RetString(p, Photo::Take(crop, who, CurrentLocation(), hasRect ? rect : nullptr));
