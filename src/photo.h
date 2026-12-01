@@ -20,4 +20,10 @@ namespace Photo
 	int         HotMods();
 	void        SetHotKey(int a_key, int a_mods);
 	std::string KeyName();  // e.g. "Shift+X"
+	// Pop-out Frame: call SetPop (head on screen 0..1 from the top left, distance) right before Take.
+	// Take then grabs shot A + depth; PopStage() becomes 2; the menu hides its frames and calls PopShotB().
+	void SetPop(float a_x, float a_y, float a_dist);
+	int  PopStage();
+	void PopShotB();
+	void SetPopDepth(int a_units);
 }
