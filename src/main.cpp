@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -494,10 +495,25 @@ namespace
 	public:
 		void Call(Params& p) override
 		{
-			const bool  crop = p.argCount > 0 && p.args[0].IsBool() && p.args[0].GetBool();
+			bool        crop = p.argCount > 0 && p.args[0].IsBool() && p.args[0].GetBool();
+			float       rect[4];
+			bool        hasRect = false;
+			const std::string spec = (p.argCount > 0 && p.args[0].IsString()) ? Arg(p, 0) : std::string();
+			if (!spec.empty()) {  // "x0,y0,x1,y1" screen fractions from the Cropping Tools page
+				const char* s = spec.c_str();
+				int         n = 0;
+				for (; n < 4 && *s; ++n) {
+					char* e = nullptr;
+					rect[n] = std::strtof(s, &e);
+					if (e == s) break;
+					s = (*e == ',') ? e + 1 : e;
+				}
+				hasRect = n == 4 && rect[2] > rect[0] && rect[3] > rect[1];
+				if (hasRect) SKSE::log::info("Photo: crop window {:.3f},{:.3f} - {:.3f},{:.3f}", rect[0], rect[1], rect[2], rect[3]);
+			}
 			std::string who = Arg(p, 1);
 			if (who == "Screen Archer Menu" || who == "undefined") who.clear();
-			RetString(p, Photo::Take(crop, who, CurrentLocation()));
+			RetString(p, Photo::Take(crop, who, CurrentLocation(), hasRect ? rect : nullptr));
 		}
 	};
 	// PhotoCopy() -> extra copy mode (0 off, 1 Full HD, 2 4:5 social); PhotoCopy(n) sets and saves it
@@ -637,7 +653,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.19"); }
+		void Call(Params& p) override { RetString(p, "1.20"); }
 	};
 
 	// ---- Take Photo hotkey (Shift+X by default), works on every SAM page while SAM is open ----
@@ -814,7 +830,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.19 loaded");
+	SKSE::log::info("SAMFx 1.20 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
