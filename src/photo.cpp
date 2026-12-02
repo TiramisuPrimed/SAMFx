@@ -395,8 +395,27 @@ namespace
 		}
 		std::size_t n = 0;
 		for (auto v : mask) n += v;
+		// letterbox (black bars from the ENB, or a black crop look) in the second shot: there the overlays are hidden,
+		// so the bars would show only where the character is. Those rows are taken whole from one shot instead:
+		// with a backdrop from the second (the bars run straight across), otherwise from the first (as on screen).
+		const auto blackRow = [&](int y) {
+			const std::uint8_t* r = &a_b.bgr[static_cast<std::size_t>(y) * w * 3];
+			for (int x = 0; x < w; x += 2)
+				if (r[x * 3] > 6 || r[x * 3 + 1] > 6 || r[x * 3 + 2] > 6) return false;
+			return true;
+		};
+		int barT = 0, barB = 0;
+		while (barT < h / 4 && blackRow(barT)) ++barT;
+		while (barB < h / 4 && blackRow(h - 1 - barB)) ++barB;
+		const bool bars = barT >= 2 && barB >= 2 && std::abs(barT - barB) <= (std::max)(barT, barB) / 2 + 2;  // both, about the same size
+		if (bars) SKSE::log::info("Photo: letterbox found ({} / {} rows) - kept straight across", barT, barB);
+		else barT = barB = 0;
 		Img out = a;
-		for (int y = 0; y < h; ++y)
+		for (int y = 0; y < h; ++y) {
+			if (y < barT || y >= h - barB) {
+				if (g_popPreferB) std::memcpy(&out.bgr[static_cast<std::size_t>(y) * w * 3], &a_b.bgr[static_cast<std::size_t>(y) * w * 3], static_cast<std::size_t>(w) * 3);
+				continue;
+			}
 			for (int x = 0; x < w; ++x) {
 				int c = 0, t = 0;
 				for (int yy = (std::max)(0, y - 1); yy <= (std::min)(h - 1, y + 1); ++yy)
@@ -405,8 +424,25 @@ namespace
 				const std::size_t i = (static_cast<std::size_t>(y) * w + x) * 3;
 				for (int ch = 0; ch < 3; ++ch) out.bgr[i + ch] = static_cast<std::uint8_t>((a.bgr[i + ch] * (t - c) + a_b.bgr[i + ch] * c) / t);
 			}
+		}
 		SKSE::log::info("Photo: character found ({:.1f}% of the picture)", 100.0 * n / mask.size());
 		a_b = std::move(out);
+	}
+
+	// the outermost row / column of a cut photo can hold the crop look's soft edge (seen where the character
+	// comes in from the second shot): give them the colour of the pixel next to them
+	void EdgeClean(Img& a_img, int x0, int y0, int x1, int y1)
+	{
+		if (x1 - x0 < 3 || y1 - y0 < 3) return;
+		auto px = [&](int x, int y) { return &a_img.bgr[(static_cast<std::size_t>(y) * a_img.w + x) * 3]; };
+		for (int x = x0; x < x1; ++x) {
+			std::memcpy(px(x, y0), px(x, y0 + 1), 3);
+			std::memcpy(px(x, y1 - 1), px(x, y1 - 2), 3);
+		}
+		for (int y = y0; y < y1; ++y) {
+			std::memcpy(px(x0, y), px(x0 + 1, y), 3);
+			std::memcpy(px(x1 - 1, y), px(x1 - 2, y), 3);
+		}
 	}
 
 	// ---- read the back buffer (render thread), then crop + encode on a worker thread ----
@@ -524,6 +560,7 @@ namespace
 				x1 = std::clamp(static_cast<int>(std::floor(r2 * img.w)), x0 + 1, img.w);
 				y1 = std::clamp(static_cast<int>(std::floor(r3 * img.h)), y0 + 1, img.h);
 				crop = true;
+				EdgeClean(img, x0, y0, x1, y1);
 			} else if (crop) TrimMattes(img, x0, y0, x1, y1);
 			const bool ok = WritePng(path, img, x0, y0, x1, y1);
 			if (ok) SKSE::log::info("Photo saved ({}x{}{})", x1 - x0, y1 - y0, crop ? ", cropped" : "");
