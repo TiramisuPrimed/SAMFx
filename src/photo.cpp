@@ -55,6 +55,7 @@ namespace
 	float            g_popX = -1.0f, g_popY = -1.0f, g_popDist = 0.0f;  // head on screen (0..1, top left) and distance
 	float            g_popFar = 0.0f;                                     // farthest skeleton bone from the camera
 	std::vector<std::pair<float, float>> g_popPts;                        // skeleton bones on screen: seeds for the fill
+	bool                                 g_popPreferB = false;            // no depth: keep shot B (backdrop hides the character in A)
 	std::atomic<int> g_popDepth{ 30 };  // how far behind the farthest bone still counts as the character (game units)
 
 	void CursorVisible(bool a_on)
@@ -325,10 +326,15 @@ namespace
 				}
 				a_ctx->Unmap(st, 0);
 				// normal depth: far = 1, reversed: far = 0. Compare the screen corners with the middle to tell which.
-				double edge = 0, mid = 0;
-				for (int k = 0; k < 4; ++k) edge += raw[static_cast<std::size_t>((k / 2) * (a_h - 1)) * a_w + (k % 2) * (a_w - 1)];
-				mid = raw[static_cast<std::size_t>(a_h / 2) * a_w + a_w / 2];
-				const bool reversed = edge / 4 < mid;
+				// The character is nearer than most of the picture: compare its spot (head or body) with the median depth.
+				std::vector<float> grid;
+				for (int y = a_h / 16; y < a_h; y += a_h / 8)
+					for (int x = a_w / 16; x < a_w; x += a_w / 8) grid.push_back(raw[static_cast<std::size_t>(y) * a_w + x]);
+				std::nth_element(grid.begin(), grid.begin() + grid.size() / 2, grid.end());
+				const float median = grid[grid.size() / 2];
+				const int   rx = std::clamp(int((g_popX >= 0.0f ? g_popX : 0.5f) * a_w), 0, a_w - 1);
+				const int   ry = std::clamp(int((g_popY >= 0.0f ? g_popY : 0.5f) * a_h), 0, a_h - 1);
+				const bool  reversed = raw[static_cast<std::size_t>(ry) * a_w + rx] > median;
 				out.resize(raw.size());
 				for (std::size_t k = 0; k < raw.size(); ++k) out[k] = reversed ? raw[k] : 1.0f - raw[k];
 				SKSE::log::info("Photo: depth buffer {} read ({}x{}, format {}{})", i, dw, dh, static_cast<int>(f), reversed ? ", reversed" : "");
@@ -347,8 +353,8 @@ namespace
 	{
 		const Img& a = g_popA;
 		if (g_popC.empty() || a.w != a_b.w || a.h != a_b.h || g_popX < 0.0f) {
-			SKSE::log::warn("Photo: Pop-out Frame skipped (no depth or no character on screen)");
-			a_b = a;
+			SKSE::log::warn("Photo: character not found in the depth buffer - saving the {} shot", g_popPreferB ? "second" : "first");
+			if (!g_popPreferB) a_b = a;
 			return;
 		}
 		const int w = a.w, h = a.h;
@@ -358,8 +364,8 @@ namespace
 		for (int y = (std::max)(0, hy - rad); y <= (std::min)(h - 1, hy + rad); ++y)
 			for (int x = (std::max)(0, hx - rad); x <= (std::min)(w - 1, hx + rad); ++x) head = (std::max)(head, g_popC[static_cast<std::size_t>(y) * w + x]);
 		if (head <= 0.0f) {
-			SKSE::log::warn("Photo: Pop-out Frame skipped (head not found in the depth buffer)");
-			a_b = a;
+			SKSE::log::warn("Photo: character not found in the depth buffer - saving the {} shot", g_popPreferB ? "second" : "first");
+			if (!g_popPreferB) a_b = a;
 			return;
 		}
 		// closeness ~ 1 / distance: everything up to popDepth behind the farthest bone (or nearer) may be the character
@@ -576,7 +582,10 @@ namespace Photo
 
 	std::string Take(bool a_crop, const std::string& a_character, const std::string& a_place, const float* a_rect)
 	{
-		if (!g_hooked) return {};
+		if (!g_hooked) {
+			g_popStage = 0;  // no photo is coming: don't leave a two-shot photo waiting
+			return {};
+		}
 		std::error_code ec;
 		const auto      dir = Folder();
 		std::filesystem::create_directories(dir, ec);
@@ -605,8 +614,9 @@ namespace Photo
 		return Narrow(file);
 	}
 
-	void SetPop(float a_x, float a_y, float a_dist, float a_far, std::vector<std::pair<float, float>> a_pts)
+	void SetPop(float a_x, float a_y, float a_dist, float a_far, std::vector<std::pair<float, float>> a_pts, bool a_preferB)
 	{
+		g_popPreferB = a_preferB;
 		g_popX = a_x;
 		g_popY = a_y;
 		g_popDist = a_dist;

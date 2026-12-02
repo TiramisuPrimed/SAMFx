@@ -204,8 +204,10 @@ namespace
 	}
 
 	// skeleton bones on screen (0..1 from the top left) and the farthest bone's distance - for Pop-out / Backdrop
-	bool SkeletonScreen(const std::string& a_name, std::vector<std::pair<float, float>>& a_pts, float& a_far)
+	bool SkeletonScreen(const std::string& a_name, std::vector<std::pair<float, float>>& a_pts, float& a_far,
+		float* a_refX = nullptr, float* a_refY = nullptr, float* a_refDist = nullptr)
 	{
+		float best = 1e9f;
 		auto* ref = FindTarget(a_name);
 		auto* cam = WorldCamera<RE::Main>();
 		if (!ref || !cam || !ref->Get3D()) return false;
@@ -218,7 +220,17 @@ namespace
 				const RE::NiPoint3 w = a_o->world.translate;
 				a_far = (std::max)(a_far, cam->world.translate.GetDistance(w));
 				float x = -1.0f, y = -1.0f;
-				if (Project(cam, w, x, y) && x >= 0.0f && x <= 1.0f && y >= 0.0f && y <= 1.0f) a_pts.emplace_back(x, 1.0f - y);
+				if (Project(cam, w, x, y) && x >= 0.0f && x <= 1.0f && y >= 0.0f && y <= 1.0f) {
+					a_pts.emplace_back(x, 1.0f - y);
+					// the bone nearest the middle of the screen: stand-in for the head when the head is out of the picture
+					const float c = (x - 0.5f) * (x - 0.5f) + (0.5f - y) * (0.5f - y);
+					if (a_refX && c < best) {
+						best = c;
+						*a_refX = x;
+						*a_refY = 1.0f - y;
+						*a_refDist = cam->world.translate.GetDistance(w);
+					}
+				}
 			}
 			if (auto* n = a_o->AsNode())
 				for (auto& c : n->GetChildren()) walk(c.get(), a_depth + 1);
@@ -230,6 +242,15 @@ namespace
 	bool FocusOn(const std::string& a_name)
 	{
 		if (!HeadScreen(a_name, g_dof.distance, g_dof.focusX, g_dof.focusY)) return false;
+		if (g_dof.focusX < 0.0f) {  // head out of the picture: focus on the body part nearest the middle instead
+			std::vector<std::pair<float, float>> pts;
+			float                                farBone = 0.0f, rx = -1.0f, ry = -1.0f, rd = 0.0f;
+			if (SkeletonScreen(a_name, pts, farBone, &rx, &ry, &rd)) {
+				g_dof.focusX = rx;
+				g_dof.focusY = ry;
+				g_dof.distance = rd;
+			}
+		}
 		static std::string lastFocus;
 		const std::string  msg = std::format("Focus on {}: distance {:.0f}, screen {:.2f} / {:.2f}", a_name, g_dof.distance, g_dof.focusX, g_dof.focusY);
 		if (msg != lastFocus) SKSE::log::info("{}", msg);
@@ -549,11 +570,22 @@ namespace
 				float dist = 0.0f, hx = -1.0f, hy = -1.0f;
 				std::vector<std::pair<float, float>> pts;
 				float                                farBone = 0.0f;
-				if (HeadScreen(Arg(p, 1), dist, hx, hy) && hx >= 0.0f && SkeletonScreen(Arg(p, 1), pts, farBone)) {
-					SKSE::log::info("Photo: two shots, head at {:.2f} / {:.2f}, distance {:.0f}, farthest bone {:.0f}, {} bones on screen",
-						hx, hy, dist, farBone, pts.size());
-					Photo::SetPop(hx, hy, dist, farBone, std::move(pts));
-				} else SKSE::log::warn("Photo: Pop-out Frame needs the character's head on screen - normal photo");
+				float rx = -1.0f, ry = -1.0f, rd = 0.0f;
+				const bool head = HeadScreen(Arg(p, 1), dist, hx, hy) && hx >= 0.0f;
+				const bool backdrop = p.argCount > 3 && p.args[3].IsBool() && p.args[3].GetBool();
+				if (!SkeletonScreen(Arg(p, 1), pts, farBone, &rx, &ry, &rd)) {
+					SKSE::log::warn("Photo: character not found on screen - {}", backdrop ? "saving the photo without the backdrop" : "normal photo");
+					if (backdrop) Photo::SetPop(-1.0f, -1.0f, 0.0f, 0.0f, {}, true);  // two shots anyway, keep the one without backdrop
+				} else {
+					if (!head) {  // head out of the picture (close-up of the body): measure from the bone nearest the middle
+						hx = rx;
+						hy = ry;
+						dist = rd;
+					}
+					SKSE::log::info("Photo: two shots, {} at {:.2f} / {:.2f}, distance {:.0f}, farthest bone {:.0f}, {} bones on screen",
+						head ? "head" : "body", hx, hy, dist, farBone, pts.size());
+					Photo::SetPop(hx, hy, dist, farBone, std::move(pts), backdrop);
+				}
 			}
 			RetString(p, Photo::Take(crop, who, CurrentLocation(), hasRect ? rect : nullptr));
 		}
@@ -705,7 +737,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.25"); }
+		void Call(Params& p) override { RetString(p, "1.26"); }
 	};
 
 	// ---- Take Photo hotkey (Shift+X by default), works on every SAM page while SAM is open ----
@@ -876,7 +908,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.25 loaded");
+	SKSE::log::info("SAMFx 1.26 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
