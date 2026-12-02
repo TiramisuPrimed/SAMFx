@@ -25,7 +25,8 @@ namespace Photo
 	// Pop-out Frame: call SetPop (head on screen 0..1 from the top left, distance) right before Take.
 	// Take then grabs shot A + depth; PopStage() becomes 2; the menu hides its frames and calls PopShotB().
 	// a_preferB: if the character can't be found, save the second shot (Backdrop) instead of the first (Pop-out)
-	void SetPop(float a_x, float a_y, float a_dist, float a_far, std::vector<std::pair<float, float>> a_pts, bool a_preferB);
+	void SetPop(float a_x, float a_y, float a_dist, float a_far, std::vector<std::pair<float, float>> a_pts, bool a_preferB,
+		std::vector<float> a_ptDist = {});
 	int  PopStage();
 	void PopShotB();
 	void SetPopDepth(int a_units);

@@ -55,6 +55,7 @@ namespace
 	float            g_popX = -1.0f, g_popY = -1.0f, g_popDist = 0.0f;  // head on screen (0..1, top left) and distance
 	float            g_popFar = 0.0f;                                     // farthest skeleton bone from the camera
 	std::vector<std::pair<float, float>> g_popPts;                        // skeleton bones on screen: seeds for the fill
+	std::vector<float>                   g_popPtD;                        // ...and each bone's distance from the camera
 	bool                                 g_popPreferB = false;            // no depth: keep shot B (backdrop hides the character in A)
 	std::atomic<int> g_popDepth{ 30 };  // how far behind the farthest bone still counts as the character (game units)
 
@@ -373,6 +374,32 @@ namespace
 		const float th = head * g_popDist / (farBone + static_cast<float>(g_popDepth));
 		std::vector<std::uint8_t> pass(static_cast<std::size_t>(w) * h);
 		for (std::size_t k = 0; k < pass.size(); ++k) pass[k] = g_popC[k] >= th ? 1 : 0;
+		// local limit: a pixel may be at most a little behind the bone nearest to it on screen. A tree or wall right
+		// behind the head is then left out even when it is nearer than the farthest bone (the feet, say).
+		if (!g_popPtD.empty() && g_popPtD.size() == g_popPts.size()) {
+			constexpr int cell = 8;
+			const float   margin = static_cast<float>(g_popDepth) + 20.0f;
+			const int     cw = (w + cell - 1) / cell, chh = (h + cell - 1) / cell;
+			std::size_t   cut = 0;
+			for (int cy = 0; cy < chh; ++cy)
+				for (int cx = 0; cx < cw; ++cx) {
+					const float px = (cx + 0.5f) * cell / w, py = (cy + 0.5f) * cell / h;
+					float       best = 1e30f, bd = 0.0f;
+					for (std::size_t i = 0; i < g_popPts.size(); ++i) {
+						const float dx = (g_popPts[i].first - px) * w, dy = (g_popPts[i].second - py) * h;
+						const float d2 = dx * dx + dy * dy;
+						if (d2 < best) { best = d2; bd = g_popPtD[i]; }
+					}
+					if (bd <= 0.0f) continue;
+					const float lim = head * g_popDist / (bd + margin);  // closeness of a surface 'margin' behind that bone
+					for (int y = cy * cell; y < (std::min)(h, (cy + 1) * cell); ++y)
+						for (int x = cx * cell; x < (std::min)(w, (cx + 1) * cell); ++x) {
+							const std::size_t k = static_cast<std::size_t>(y) * w + x;
+							if (pass[k] && g_popC[k] < lim) { pass[k] = 0; ++cut; }
+						}
+				}
+			SKSE::log::info("Photo: {:.1f}% of the picture left out as background behind the character", 100.0 * cut / pass.size());
+		}
 		// ...but only what is connected on screen to the skeleton: walls or pillars beside the character stay out
 		std::vector<std::uint8_t> mask(pass.size(), 0);
 		std::vector<int>          stack;
@@ -651,8 +678,10 @@ namespace Photo
 		return Narrow(file);
 	}
 
-	void SetPop(float a_x, float a_y, float a_dist, float a_far, std::vector<std::pair<float, float>> a_pts, bool a_preferB)
+	void SetPop(float a_x, float a_y, float a_dist, float a_far, std::vector<std::pair<float, float>> a_pts, bool a_preferB,
+		std::vector<float> a_ptDist)
 	{
+		g_popPtD = std::move(a_ptDist);
 		g_popPreferB = a_preferB;
 		g_popX = a_x;
 		g_popY = a_y;
