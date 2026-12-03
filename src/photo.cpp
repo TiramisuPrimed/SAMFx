@@ -385,7 +385,7 @@ namespace
 			const float margin = static_cast<float>(g_popDepth) + 20.0f;
 			// pixels per game unit at distance 1, from pairs of bones (foreshortening only lowers it: take a high one)
 			std::vector<float> ks;
-			const std::size_t  step = (std::max)<std::size_t>(1, nb / 60);
+			const std::size_t  step = nb / 60 > 0 ? nb / 60 : 1;
 			for (std::size_t i = 0; i < nb; i += step)
 				for (std::size_t j = i + step; j < nb; j += step) {
 					const float wx = I(i, 1) - I(j, 1), wy = I(i, 2) - I(j, 2), wz = I(i, 3) - I(j, 3);
