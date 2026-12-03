@@ -374,31 +374,56 @@ namespace
 		const float th = head * g_popDist / (farBone + static_cast<float>(g_popDepth));
 		std::vector<std::uint8_t> pass(static_cast<std::size_t>(w) * h);
 		for (std::size_t k = 0; k < pass.size(); ++k) pass[k] = g_popC[k] >= th ? 1 : 0;
-		// local limit: a pixel may be at most a little behind the bone nearest to it on screen. A tree or wall right
-		// behind the head is then left out even when it is nearer than the farthest bone (the feet, say).
-		if (!g_popPtD.empty() && g_popPtD.size() == g_popPts.size()) {
-			constexpr int cell = 8;
-			const float   margin = static_cast<float>(g_popDepth) + 20.0f;
-			const int     cw = (w + cell - 1) / cell, chh = (h + cell - 1) / cell;
-			std::size_t   cut = 0;
-			for (int cy = 0; cy < chh; ++cy)
-				for (int cx = 0; cx < cw; ++cx) {
-					const float px = (cx + 0.5f) * cell / w, py = (cy + 0.5f) * cell / h;
-					float       best = 1e30f, bd = 0.0f;
-					for (std::size_t i = 0; i < g_popPts.size(); ++i) {
-						const float dx = (g_popPts[i].first - px) * w, dy = (g_popPts[i].second - py) * h;
-						const float d2 = dx * dx + dy * dy;
-						if (d2 < best) { best = d2; bd = g_popPtD[i]; }
-					}
-					if (bd <= 0.0f) continue;
-					const float lim = head * g_popDist / (bd + margin);  // closeness of a surface 'margin' behind that bone
-					for (int y = cy * cell; y < (std::min)(h, (cy + 1) * cell); ++y)
-						for (int x = cx * cell; x < (std::min)(w, (cx + 1) * cell); ++x) {
-							const std::size_t k = static_cast<std::size_t>(y) * w + x;
-							if (pass[k] && g_popC[k] < lim) { pass[k] = 0; ++cut; }
-						}
+		// The character is the skeleton plus a little around it: every bone is a capsule from its parent bone,
+		// as wide as body, hair and clothes reach there (small for hands and feet). Inside it a pixel may only be a
+		// little behind that bone. So a pillar the hand rests on, the floor under the feet or a tree right behind
+		// the head stay out, even when they are as near as the character.
+		constexpr std::size_t kInfo = 8;
+		const std::size_t     nb = g_popPts.size();
+		if (nb && g_popPtD.size() == nb * kInfo) {
+			auto        I = [&](std::size_t i, std::size_t f) { return g_popPtD[i * kInfo + f]; };
+			const float margin = static_cast<float>(g_popDepth) + 20.0f;
+			// pixels per game unit at distance 1, from pairs of bones (foreshortening only lowers it: take a high one)
+			std::vector<float> ks;
+			const std::size_t  step = (std::max)<std::size_t>(1, nb / 60);
+			for (std::size_t i = 0; i < nb; i += step)
+				for (std::size_t j = i + step; j < nb; j += step) {
+					const float wx = I(i, 1) - I(j, 1), wy = I(i, 2) - I(j, 2), wz = I(i, 3) - I(j, 3);
+					const float wd = std::sqrt(wx * wx + wy * wy + wz * wz);
+					if (wd < 15.0f) continue;
+					const float pd = std::hypot((g_popPts[i].first - g_popPts[j].first) * w, (g_popPts[i].second - g_popPts[j].second) * h);
+					ks.push_back(pd * 0.5f * (I(i, 0) + I(j, 0)) / wd);
 				}
-			SKSE::log::info("Photo: {:.1f}% of the picture left out as background behind the character", 100.0 * cut / pass.size());
+			float K = h * 0.96f;  // about a 55 degree view if the skeleton can't tell
+			if (ks.size() >= 5) {
+				std::sort(ks.begin(), ks.end());
+				K = ks[ks.size() * 9 / 10];
+			}
+			std::vector<float> best(pass.size(), 1e30f), lim(pass.size(), 0.0f);
+			for (std::size_t i = 0; i < nb; ++i) {
+				const float reach = I(i, 4), d1 = I(i, 0), d0 = I(i, 7);
+				if (reach <= 0.0f || d1 <= 0.0f || d0 <= 0.0f) continue;
+				const float x1 = g_popPts[i].first * w, y1 = g_popPts[i].second * h;
+				const float x0 = I(i, 5) * w, y0 = I(i, 6) * h;
+				const float r = K * reach / (std::min)(d0, d1);  // widest end, in pixels
+				const int   bx0 = (std::max)(0, int((std::min)(x0, x1) - r)), bx1 = (std::min)(w - 1, int((std::max)(x0, x1) + r));
+				const int   by0 = (std::max)(0, int((std::min)(y0, y1) - r)), by1 = (std::min)(h - 1, int((std::max)(y0, y1) + r));
+				const float sx = x1 - x0, sy = y1 - y0, sl = sx * sx + sy * sy;
+				for (int y = by0; y <= by1; ++y)
+					for (int x = bx0; x <= bx1; ++x) {
+						const float t = sl > 0.0f ? std::clamp(((x - x0) * sx + (y - y0) * sy) / sl, 0.0f, 1.0f) : 1.0f;
+						const float dx = x - (x0 + t * sx), dy = y - (y0 + t * sy), dd = dx * dx + dy * dy;
+						const float bd = d0 + t * (d1 - d0), rr = K * reach / bd;
+						const std::size_t k = static_cast<std::size_t>(y) * w + x;
+						if (dd > rr * rr || dd >= best[k]) continue;
+						best[k] = dd;
+						lim[k] = head * g_popDist / (bd + margin);  // closeness of a surface 'margin' behind the bone
+					}
+			}
+			std::size_t cut = 0;
+			for (std::size_t k = 0; k < pass.size(); ++k)
+				if (pass[k] && (lim[k] <= 0.0f || g_popC[k] < lim[k])) { pass[k] = 0; ++cut; }
+			SKSE::log::info("Photo: {:.1f}% of the picture left out as background around the character", 100.0 * cut / pass.size());
 		}
 		// ...but only what is connected on screen to the skeleton: walls or pillars beside the character stay out
 		std::vector<std::uint8_t> mask(pass.size(), 0);

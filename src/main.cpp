@@ -203,41 +203,70 @@ namespace
 		return true;
 	}
 
-	// skeleton bones on screen (0..1 from the top left) and the farthest bone's distance - for Pop-out / Backdrop
-	bool SkeletonScreen(const std::string& a_name, std::vector<std::pair<float, float>>& a_pts, float& a_far,
-		float* a_refX = nullptr, float* a_refY = nullptr, float* a_refDist = nullptr, std::vector<float>* a_dists = nullptr)
+	// how far (game units) the body, hair and clothes reach around a bone - small for hands and feet, so the
+	// pillar a hand rests on or the floor under the feet stays out of the Pop-out / Backdrop mask
+	float BoneReach(const char* a_name)
 	{
-		if (a_dists) a_dists->clear();
+		const std::string n = Lower(a_name);
+		auto has = [&](const char* s) { return n.find(s) != std::string::npos; };
+		if (has("root")) return 0.0f;
+		if (has("finger") || has("hand") || has("magic") || has("toe") || has("foot")) return 10.0f;
+		if (has("head")) return 30.0f;
+		if (has("arm")) return 18.0f;
+		if (has("thigh") || has("calf") || has("breast") || has("butt") || has("belly")) return 25.0f;
+		return 35.0f;
+	}
+	// skeleton bones on screen (0..1 from the top left) and the farthest bone's distance - for Pop-out / Backdrop.
+	// a_info gets 8 numbers per bone on screen: distance, world x/y/z, reach, parent bone screen x/y, parent distance
+	bool SkeletonScreen(const std::string& a_name, std::vector<std::pair<float, float>>& a_pts, float& a_far,
+		float* a_refX = nullptr, float* a_refY = nullptr, float* a_refDist = nullptr, std::vector<float>* a_info = nullptr)
+	{
+		if (a_info) a_info->clear();
 		float best = 1e9f;
 		auto* ref = FindTarget(a_name);
 		auto* cam = WorldCamera<RE::Main>();
 		if (!ref || !cam || !ref->Get3D()) return false;
 		a_pts.clear();
 		a_far = 0.0f;
-		std::function<void(RE::NiAVObject*, int)> walk = [&](RE::NiAVObject* a_o, int a_depth) {
+		std::function<void(RE::NiAVObject*, int, RE::NiAVObject*)> walk = [&](RE::NiAVObject* a_o, int a_depth, RE::NiAVObject* a_parent) {
 			if (!a_o || a_depth > 64) return;
 			const char* nm = a_o->name.c_str();
+			RE::NiAVObject* nextParent = a_parent;
 			if (nm && std::strncmp(nm, "NPC ", 4) == 0) {
 				const RE::NiPoint3 w = a_o->world.translate;
-				a_far = (std::max)(a_far, cam->world.translate.GetDistance(w));
+				const float        d = cam->world.translate.GetDistance(w);
+				const float        reach = BoneReach(nm);
+				if (reach > 0.0f) nextParent = a_o;
+				a_far = (std::max)(a_far, d);
 				float x = -1.0f, y = -1.0f;
 				if (Project(cam, w, x, y) && x >= 0.0f && x <= 1.0f && y >= 0.0f && y <= 1.0f) {
 					a_pts.emplace_back(x, 1.0f - y);
-					if (a_dists) a_dists->push_back(cam->world.translate.GetDistance(w));
+					if (a_info) {
+						float px = x, py = y, pd = d;  // parent bone (the capsule runs from it to this bone)
+						if (a_parent) {
+							float qx = -1.0f, qy = -1.0f;
+							if (Project(cam, a_parent->world.translate, qx, qy)) {
+								px = qx;
+								py = qy;
+								pd = cam->world.translate.GetDistance(a_parent->world.translate);
+							}
+						}
+						a_info->insert(a_info->end(), { d, w.x, w.y, w.z, reach, px, 1.0f - py, pd });
+					}
 					// the bone nearest the middle of the screen: stand-in for the head when the head is out of the picture
 					const float c = (x - 0.5f) * (x - 0.5f) + (0.5f - y) * (0.5f - y);
 					if (a_refX && c < best) {
 						best = c;
 						*a_refX = x;
 						*a_refY = 1.0f - y;
-						*a_refDist = cam->world.translate.GetDistance(w);
+						*a_refDist = d;
 					}
 				}
 			}
 			if (auto* n = a_o->AsNode())
-				for (auto& c : n->GetChildren()) walk(c.get(), a_depth + 1);
+				for (auto& c : n->GetChildren()) walk(c.get(), a_depth + 1, nextParent);
 		};
-		walk(ref->Get3D(), 0);
+		walk(ref->Get3D(), 0, nullptr);
 		return !a_pts.empty();
 	}
 
@@ -740,7 +769,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.28"); }
+		void Call(Params& p) override { RetString(p, "1.29"); }
 	};
 
 	// ---- Take Photo hotkey (Shift+X by default), works on every SAM page while SAM is open ----
@@ -911,7 +940,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.28 loaded");
+	SKSE::log::info("SAMFx 1.29 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
