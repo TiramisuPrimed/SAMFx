@@ -58,7 +58,25 @@ namespace
 	std::vector<float>                   g_popPtD;                        // ...and each bone's distance from the camera
 	bool                                 g_popPreferB = false;
 	float                                g_popGround = 0.0f;              // height (world Z) of the ground the character stands on
-	bool                                 g_popGroundOk = false;            // no depth: keep shot B (backdrop hides the character in A)
+	bool                                 g_popGroundOk = false;
+	RE::NiPointer<RE::NiAVObject>        g_popObj;                        // the character's 3D: hidden for one extra frame
+	std::vector<float>                   g_popCul;                        // closeness with the character hidden
+	int                                  g_depthRev = -1;                 // depth direction found in shot A (-1 unknown)
+	bool                                 g_popObjWasCulled = false;
+
+	template <class T>
+	bool IsCulled(T* a_o)
+	{
+		if constexpr (requires { a_o->GetAppCulled(); }) return a_o->GetAppCulled();
+		else return false;
+	}
+	template <class T>
+	void SetCulled(T* a_o, bool a_on)
+	{
+		if constexpr (requires { a_o->SetAppCulled(a_on); }) a_o->SetAppCulled(a_on);
+		else if (a_on) a_o->GetFlags().set(RE::NiAVObject::Flag::kHidden);
+		else a_o->GetFlags().reset(RE::NiAVObject::Flag::kHidden);
+	}            // no depth: keep shot B (backdrop hides the character in A)
 	std::atomic<int> g_popDepth{ 30 };  // how far behind the farthest bone still counts as the character (game units)
 
 	void CursorVisible(bool a_on)
@@ -337,7 +355,8 @@ namespace
 				const float median = grid[grid.size() / 2];
 				const int   rx = std::clamp(int((g_popX >= 0.0f ? g_popX : 0.5f) * a_w), 0, a_w - 1);
 				const int   ry = std::clamp(int((g_popY >= 0.0f ? g_popY : 0.5f) * a_h), 0, a_h - 1);
-				const bool  reversed = raw[static_cast<std::size_t>(ry) * a_w + rx] > median;
+				const bool  reversed = g_depthRev >= 0 ? g_depthRev == 1 : raw[static_cast<std::size_t>(ry) * a_w + rx] > median;
+				g_depthRev = reversed ? 1 : 0;
 				out.resize(raw.size());
 				for (std::size_t k = 0; k < raw.size(); ++k) out[k] = reversed ? raw[k] : 1.0f - raw[k];
 				SKSE::log::info("Photo: depth buffer {} read ({}x{}, format {}{})", i, dw, dh, static_cast<int>(f), reversed ? ", reversed" : "");
@@ -349,6 +368,7 @@ namespace
 	}
 
 	Img              g_popA;     // shot A, kept until shot B arrives
+	Img              g_popB;     // shot B, kept while the character is hidden for a frame
 	std::vector<float> g_popC;   // its closeness
 
 	// character pixels (depth near the head or nearer) from B, the rest from A; 1-pixel soft edge
@@ -375,14 +395,25 @@ namespace
 		const float farBone = (std::max)(g_popFar, g_popDist);
 		const float th = head * g_popDist / (farBone + static_cast<float>(g_popDepth));
 		std::vector<std::uint8_t> pass(static_cast<std::size_t>(w) * h);
-		for (std::size_t k = 0; k < pass.size(); ++k) pass[k] = g_popC[k] >= th ? 1 : 0;
+		// Best: the same view once more with the character hidden. Whatever got farther away there was her -
+		// exactly her, with wings, tail, hair and weapons, and never the floor or a wall she touches.
+		const bool diff = g_popCul.size() == g_popC.size();
+		if (diff) {
+			std::size_t n = 0;
+			for (std::size_t k = 0; k < pass.size(); ++k) {
+				pass[k] = g_popC[k] > g_popCul[k] * 1.01f + 1e-6f ? 1 : 0;
+				n += pass[k];
+			}
+			SKSE::log::info("Photo: character measured with her hidden for a frame ({:.1f}% of the picture)", 100.0 * n / pass.size());
+		} else
+			for (std::size_t k = 0; k < pass.size(); ++k) pass[k] = g_popC[k] >= th ? 1 : 0;
 		// The character is the skeleton plus a little around it: every bone is a capsule from its parent bone,
 		// as wide as body, hair and clothes reach there (small for hands and feet). Inside it a pixel may only be a
 		// little behind that bone. So a pillar the hand rests on, the floor under the feet or a tree right behind
 		// the head stay out, even when they are as near as the character.
 		constexpr std::size_t kInfo = 9;
 		const std::size_t     nb = g_popPts.size();
-		if (nb && g_popPtD.size() == nb * kInfo) {
+		if (!diff && nb && g_popPtD.size() == nb * kInfo) {
 			auto        I = [&](std::size_t i, std::size_t f) { return g_popPtD[i * kInfo + f]; };
 			const float margin = static_cast<float>(g_popDepth) + 20.0f;
 			// pixels per game unit at distance 1, from pairs of bones (foreshortening only lowers it: take a high one)
@@ -701,13 +732,22 @@ namespace
 			stage->Release();
 		}
 		std::vector<float> depth;
-		if (ok && g_popStage == 1) depth = ReadDepth(dev, ctx, img.w, img.h);
+		if (ok && g_popStage == 1) {
+			g_depthRev = -1;
+			depth = ReadDepth(dev, ctx, img.w, img.h);
+		}
+		if (g_popStage == 4) {  // the extra frame with the character hidden: only its depth is used
+			if (ok) g_popCul = ReadDepth(dev, ctx, img.w, img.h);
+			if (g_popObj) SetCulled(g_popObj.get(), g_popObjWasCulled);  // always show her again
+			g_popObj = nullptr;
+		}
 		if (resolved) resolved->Release();
 		ctx->Release();
 		dev->Release();
 		back->Release();
 		if (!ok) {
 			g_popStage = 0;
+			g_popB = {};
 			return;
 		}
 		if (g_popStage == 1) {  // shot A: keep it, the menu now hides the frames and asks for shot B
@@ -717,8 +757,23 @@ namespace
 			g_popStage = 2;
 			return;
 		}
+		if (g_popStage == 3 && g_popObj && !g_popC.empty()) {  // shot B: keep it, hide her and wait for one more frame
+			g_popB = std::move(img);
+			g_popObjWasCulled = IsCulled(g_popObj.get());
+			SetCulled(g_popObj.get(), true);
+			g_popStage = 4;
+			g_delay = 2;
+			g_pending = true;
+			return;
+		}
+		if (g_popStage == 4) {
+			img = std::move(g_popB);
+			g_popB = {};
+			g_popStage = 3;
+		}
 		if (g_popStage == 3) {
 			PopComposite(img);
+			g_popCul.clear();
 			g_popStage = 0;
 			g_popA = {};
 			g_popC.clear();
@@ -757,7 +812,7 @@ namespace
 		if (g_pending && --g_delay <= 0) {
 			g_pending = false;
 			Capture(a_sc);
-			if (g_popStage != 2) CursorVisible(true);
+			if (g_popStage != 2 && g_popStage != 4) CursorVisible(true);
 		} else if (g_popStage == 2 && ++g_popWait > 120) {  // the menu never asked for shot B: save shot A as it is
 			SKSE::log::warn("Photo: Pop-out Frame timed out, saving the normal photo");
 			g_popC.clear();  // no depth: the composite keeps shot A
@@ -844,8 +899,11 @@ namespace Photo
 		g_popFar = a_far;
 		g_popPts = std::move(a_pts);
 		g_popGroundOk = false;
+		g_popObj = nullptr;
+		g_popCul.clear();
 		g_popStage = 1;
 	}
+	void SetPopActor(void* a_3d) { g_popObj = RE::NiPointer<RE::NiAVObject>(static_cast<RE::NiAVObject*>(a_3d)); }
 	void SetPopGround(float a_z)
 	{
 		g_popGround = a_z;

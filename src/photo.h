@@ -29,6 +29,8 @@ namespace Photo
 		std::vector<float> a_ptDist = {});
 	// height (world Z) of the ground under the character: the floor below it stays out of the Pop-out. Call after SetPop.
 	void SetPopGround(float a_z);
+	// the character's 3D (RE::NiAVObject*): hidden for one extra frame to measure exactly where she is. Call after SetPop.
+	void SetPopActor(void* a_3d);
 	int  PopStage();
 	void PopShotB();
 	void SetPopDepth(int a_units);

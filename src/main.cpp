@@ -653,7 +653,10 @@ namespace
 					SKSE::log::info("Photo: two shots, {} at {:.2f} / {:.2f}, distance {:.0f}, farthest bone {:.0f}, {} bones on screen",
 						head ? "head" : "body", hx, hy, dist, farBone, pts.size());
 					Photo::SetPop(hx, hy, dist, farBone, std::move(pts), backdrop, std::move(ptDist));
-					if (auto* who3 = FindTarget(Arg(p, 1))) Photo::SetPopGround(who3->GetPosition().z);
+					if (auto* who3 = FindTarget(Arg(p, 1))) {
+						Photo::SetPopGround(who3->GetPosition().z);
+						Photo::SetPopActor(who3->Get3D());
+					}
 				}
 			}
 			RetString(p, Photo::Take(crop, who, CurrentLocation(), hasRect ? rect : nullptr));
@@ -806,7 +809,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.35"); }
+		void Call(Params& p) override { RetString(p, "1.36"); }
 	};
 
 	// ---- Take Photo hotkey (Shift+X by default), works on every SAM page while SAM is open ----
@@ -977,7 +980,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.35 loaded");
+	SKSE::log::info("SAMFx 1.36 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
