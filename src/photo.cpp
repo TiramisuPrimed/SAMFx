@@ -444,8 +444,8 @@ namespace
 				const float l = 0.114f * p[0] + 0.587f * p[1] + 0.299f * p[2];
 				switch (g_fxBg) {
 				case 1: case 5: o[0] = o[1] = o[2] = l; break;                         // black and white
-				case 2: for (int c = 0; c < 3; ++c) o[c] = p[c] * 0.4f; break;       // darker
-				case 3: o[0] = o[1] = o[2] = l * 0.4f; break;                        // black and white, darker
+				case 2: for (int c = 0; c < 3; ++c) o[c] = p[c] * 0.55f; break;      // darker
+				case 3: o[0] = o[1] = o[2] = l * 0.55f; break;                       // black and white, darker
 				case 4: o[0] = l * 0.78f; o[1] = l * 0.95f; o[2] = l * 1.08f; break; // sepia
 				default: for (int c = 0; c < 3; ++c) o[c] = p[c];
 				}
@@ -795,6 +795,36 @@ namespace
 			stack.pop_back();
 			const int x = k % w, y = k / w;
 			seed(x - 1, y); seed(x + 1, y); seed(x, y - 1); seed(x, y + 1);
+		}
+		// loose specks (a bit of grass or a particle that moved, picked up next to a bone) are not her: keep only
+		// pieces of a real size - wings, tail and weapons are joined to her and stay
+		{
+			std::vector<int> lab(mask.size(), 0), sizes(1, 0), q;
+			for (std::size_t s0 = 0; s0 < mask.size(); ++s0) {
+				if (!mask[s0] || lab[s0]) continue;
+				const int id = static_cast<int>(sizes.size());
+				int       cnt = 0;
+				q.assign(1, static_cast<int>(s0));
+				lab[s0] = id;
+				while (!q.empty()) {
+					const int k = q.back();
+					q.pop_back();
+					++cnt;
+					const int x = k % w, y = k / w;
+					const int nb4[4] = { x > 0 ? k - 1 : -1, x < w - 1 ? k + 1 : -1, y > 0 ? k - w : -1, y < h - 1 ? k + w : -1 };
+					for (int j : nb4)
+						if (j >= 0 && mask[j] && !lab[j]) { lab[j] = id; q.push_back(j); }
+				}
+				sizes.push_back(cnt);
+			}
+			int big = 0;
+			for (int v : sizes) big = (std::max)(big, v);
+			const int minSize = (std::max)(w * h / 20000, big / 100);
+			int pieces = 0;
+			for (std::size_t i = 1; i < sizes.size(); ++i) pieces += sizes[i] < minSize ? 1 : 0;
+			for (std::size_t k = 0; k < mask.size(); ++k)
+				if (mask[k] && sizes[lab[k]] < minSize) mask[k] = 0;
+			if (pieces) SKSE::log::info("Photo: {} loose specks left out", pieces);
 		}
 		std::size_t n = 0;
 		for (auto v : mask) n += v;
