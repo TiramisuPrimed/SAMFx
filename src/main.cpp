@@ -633,6 +633,21 @@ namespace
 			}
 			std::string who = Arg(p, 1);
 			if (who == "Screen Archer Menu" || who == "undefined") who.clear();
+			{  // photo effects "background,outline,colour,size,sticker" (5th argument, Cropping Tools page)
+				int v[5] = { 0, 0, 0, 4, 0 };
+				if (p.argCount > 4 && p.args[4].IsString()) {
+					const std::string fs = Arg(p, 4);
+					const char*       s = fs.c_str();
+					for (int i = 0; i < 5 && *s; ++i) {
+						char* e = nullptr;
+						const long n = std::strtol(s, &e, 10);
+						if (e == s) break;
+						v[i] = static_cast<int>(n);
+						s = (*e == ',') ? e + 1 : e;
+					}
+				}
+				Photo::SetPhotoFx(v[0], v[1], v[2], v[3], v[4] != 0);
+			}
 			if (p.argCount > 2 && p.args[2].IsBool() && p.args[2].GetBool()) {  // Pop-out Frame
 				float dist = 0.0f, hx = -1.0f, hy = -1.0f;
 				std::vector<std::pair<float, float>> pts;
@@ -809,7 +824,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.37"); }
+		void Call(Params& p) override { RetString(p, "1.38"); }
 	};
 
 	// ---- Take Photo hotkey (Shift+X by default), works on every SAM page while SAM is open ----
@@ -980,7 +995,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.37 loaded");
+	SKSE::log::info("SAMFx 1.38 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());

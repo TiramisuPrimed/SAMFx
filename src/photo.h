@@ -31,6 +31,10 @@ namespace Photo
 	void SetPopGround(float a_z);
 	// the character's 3D (RE::NiAVObject*): hidden for one extra frame to measure exactly where she is. Call after SetPop.
 	void SetPopActor(void* a_3d);
+	// photo effects for the next Pop-out photo: background look (0 off, 1 black and white, 2 darker,
+	// 3 black and white darker, 4 sepia, 5 her in black and white), outline (0 off, 1 glow, 2 line, 3 neon),
+	// outline colour 0..9, size 1..10, sticker PNG with a see-through background
+	void SetPhotoFx(int a_bg, int a_outline, int a_colour, int a_size, bool a_sticker);
 	int  PopStage();
 	void PopShotB();
 	void SetPopDepth(int a_units);

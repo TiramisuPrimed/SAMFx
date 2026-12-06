@@ -42,6 +42,7 @@ namespace
 	const GUID kCLSID_WICImagingFactory = { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
 	const GUID kGUID_ContainerFormatPng = { 0x1b7cfaf4, 0x713f, 0x473c, { 0xbb, 0xcd, 0x61, 0x37, 0x42, 0x5f, 0xae, 0xaf } };
 	const GUID kGUID_WICPixelFormat24bppBGR = { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0c } };
+	const GUID kGUID_WICPixelFormat32bppBGRA = { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f } };
 
 	using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 	PresentFn         g_origPresent = nullptr;
@@ -59,6 +60,11 @@ namespace
 	bool                                 g_popPreferB = false;
 	float                                g_popGround = 0.0f;              // height (world Z) of the ground the character stands on
 	bool                                 g_popGroundOk = false;
+	// photo effects that need the character's outline: background look, outline / glow, sticker
+	int                                  g_fxBg = 0, g_fxOl = 0, g_fxOc = 0, g_fxOz = 4;
+	bool                                 g_fxStk = false;
+	std::vector<std::uint8_t>            g_stk;                           // sticker pixels (BGRA), cut to her
+	int                                  g_stkW = 0, g_stkH = 0;
 	RE::NiPointer<RE::NiAVObject>        g_popObj;                        // the character's 3D: hidden for one extra frame
 	std::vector<float>                   g_popCul;                        // closeness with the character hidden
 	int                                  g_depthRev = -1;                 // depth direction found in shot A (-1 unknown)
@@ -254,6 +260,36 @@ namespace
 		return ok;
 	}
 
+	// 4 bytes per pixel (blue, green, red, alpha): the sticker
+	bool WritePngBGRA(const std::wstring& a_path, const std::vector<std::uint8_t>& a_px, int a_w, int a_h)
+	{
+		const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		bool          ok = false;
+		IWICImagingFactory*    fac = nullptr;
+		IWICStream*            st = nullptr;
+		IWICBitmapEncoder*     enc = nullptr;
+		IWICBitmapFrameEncode* fr = nullptr;
+		do {
+			if (FAILED(CoCreateInstance(kCLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), reinterpret_cast<void**>(&fac)))) break;
+			if (FAILED(fac->CreateStream(&st)) || FAILED(st->InitializeFromFilename(a_path.c_str(), GENERIC_WRITE))) break;
+			if (FAILED(fac->CreateEncoder(kGUID_ContainerFormatPng, nullptr, &enc)) || FAILED(enc->Initialize(st, WICBitmapEncoderNoCache))) break;
+			if (FAILED(enc->CreateNewFrame(&fr, nullptr)) || FAILED(fr->Initialize(nullptr))) break;
+			if (FAILED(fr->SetSize(static_cast<UINT>(a_w), static_cast<UINT>(a_h)))) break;
+			WICPixelFormatGUID pf = kGUID_WICPixelFormat32bppBGRA;
+			if (FAILED(fr->SetPixelFormat(&pf))) break;
+			std::vector<std::uint8_t> px = a_px;
+			if (FAILED(fr->WritePixels(static_cast<UINT>(a_h), static_cast<UINT>(a_w) * 4, static_cast<UINT>(px.size()), px.data()))) break;
+			if (FAILED(fr->Commit()) || FAILED(enc->Commit())) break;
+			ok = true;
+		} while (false);
+		if (fr) fr->Release();
+		if (enc) enc->Release();
+		if (st) st->Release();
+		if (fac) fac->Release();
+		if (SUCCEEDED(co)) CoUninitialize();
+		return ok;
+	}
+
 	// ---- smaller copy: box-filtered resize of a region, optionally centre-cropped to a target shape ----
 	Img Resized(const Img& m, int x0, int y0, int x1, int y1, int a_w, int a_h)
 	{
@@ -386,6 +422,128 @@ namespace
 	Img              g_popA;     // shot A, kept until shot B arrives
 	Img              g_popB;     // shot B, kept while the character is hidden for a frame
 	std::vector<float> g_popC;   // its closeness
+
+	// ---- photo effects on the finished picture, using her outline (mask) ----
+	// a: shot A (with every overlay), b: shot B (frames hidden), out: the composite, mask: her pixels
+	void PhotoFx(Img& out, const Img& a, const Img& b, const std::vector<std::uint8_t>& mask)
+	{
+		if (!g_fxBg && !g_fxOl && !g_fxStk) return;
+		const int w = out.w, h = out.h;
+		const std::size_t N = static_cast<std::size_t>(w) * h;
+		std::vector<float> al(N, 0.0f);  // how much of a pixel is her (soft edge)
+		for (int y = 0; y < h; ++y)
+			for (int x = 0; x < w; ++x) {
+				int c = 0, t = 0;
+				for (int yy = (std::max)(0, y - 1); yy <= (std::min)(h - 1, y + 1); ++yy)
+					for (int xx = (std::max)(0, x - 1); xx <= (std::min)(w - 1, x + 1); ++xx, ++t) c += mask[static_cast<std::size_t>(yy) * w + xx];
+				al[static_cast<std::size_t>(y) * w + x] = float(c) / float(t);
+			}
+		// 1) background look: only the world changes - frames and overlays (where shot A differs a lot from shot B) stay
+		if (g_fxBg) {
+			const auto look = [&](const std::uint8_t* p, float o[3]) {
+				const float l = 0.114f * p[0] + 0.587f * p[1] + 0.299f * p[2];
+				switch (g_fxBg) {
+				case 1: case 5: o[0] = o[1] = o[2] = l; break;                         // black and white
+				case 2: for (int c = 0; c < 3; ++c) o[c] = p[c] * 0.4f; break;       // darker
+				case 3: o[0] = o[1] = o[2] = l * 0.4f; break;                        // black and white, darker
+				case 4: o[0] = l * 0.78f; o[1] = l * 0.95f; o[2] = l * 1.08f; break; // sepia
+				default: for (int c = 0; c < 3; ++c) o[c] = p[c];
+				}
+			};
+			for (std::size_t k = 0; k < N; ++k) {
+				const std::uint8_t* pb = &b.bgr[k * 3];
+				const std::uint8_t* pa = &a.bgr[k * 3];
+				float wgt;
+				if (g_fxBg == 5) wgt = al[k];  // "her in black and white, the world in colour"
+				else {
+					int d = 0;
+					for (int c = 0; c < 3; ++c) d = (std::max)(d, std::abs(int(pa[c]) - int(pb[c])));
+					const float ov = (std::min)(1.0f, d * 4.0f / 255.0f);  // an overlay covers this pixel
+					wgt = (1.0f - al[k]) * (1.0f - ov);
+				}
+				if (wgt <= 0.0f) continue;
+				float o[3];
+				look(pb, o);
+				std::uint8_t* q = &out.bgr[k * 3];
+				for (int c = 0; c < 3; ++c) q[c] = static_cast<std::uint8_t>(std::clamp(q[c] + (o[c] - pb[c]) * wgt, 0.0f, 255.0f));
+			}
+			SKSE::log::info("Photo: background look {}", g_fxBg);
+		}
+		// 2) outline or glow around her (on top of the background and frames, under her)
+		std::vector<float> ol;
+		if (g_fxOl) {
+			static const std::uint8_t pal[10][3] = { { 255, 255, 255 }, { 0, 0, 0 }, { 80, 190, 240 }, { 70, 60, 230 }, { 200, 140, 255 },
+				{ 255, 90, 200 }, { 255, 140, 60 }, { 255, 230, 90 }, { 120, 230, 110 }, { 40, 160, 255 } };  // BGR
+			const std::uint8_t* col = pal[std::clamp(g_fxOc, 0, 9)];
+			const float u = h / 360.0f, sz = static_cast<float>(std::clamp(g_fxOz, 1, 10));
+			const float line = (g_fxOl == 2 ? 0.6f : g_fxOl == 3 ? 0.5f : 0.0f) * sz * u;
+			const float glow = (g_fxOl == 1 || g_fxOl == 3) ? 3.0f * sz * u : 0.0f;
+			const float R = (std::max)(line + 1.0f, glow);
+			// distance to her (chamfer 3-4, in thirds of a pixel), only out to R
+			const int cap = int(R * 3.0f) + 6;
+			std::vector<std::uint16_t> d(N, static_cast<std::uint16_t>(cap));
+			for (std::size_t k = 0; k < N; ++k) if (al[k] >= 0.5f) d[k] = 0;
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x) {
+					std::uint16_t& v = d[static_cast<std::size_t>(y) * w + x];
+					if (x > 0) v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y) * w + x - 1] + 3));
+					if (y > 0) {
+						v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y - 1) * w + x] + 3));
+						if (x > 0) v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y - 1) * w + x - 1] + 4));
+						if (x < w - 1) v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y - 1) * w + x + 1] + 4));
+					}
+				}
+			for (int y = h - 1; y >= 0; --y)
+				for (int x = w - 1; x >= 0; --x) {
+					std::uint16_t& v = d[static_cast<std::size_t>(y) * w + x];
+					if (x < w - 1) v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y) * w + x + 1] + 3));
+					if (y < h - 1) {
+						v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y + 1) * w + x] + 3));
+						if (x < w - 1) v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y + 1) * w + x + 1] + 4));
+						if (x > 0) v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y + 1) * w + x - 1] + 4));
+					}
+				}
+			ol.assign(N, 0.0f);
+			for (std::size_t k = 0; k < N; ++k) {
+				const float dist = d[k] / 3.0f;
+				if (dist >= R + 1.0f) continue;
+				float o = 0.0f;
+				if (line > 0.0f) o = std::clamp(line + 1.0f - dist, 0.0f, 1.0f);
+				if (glow > 0.0f) { const float g = (std::max)(0.0f, 1.0f - dist / glow); o = (std::max)(o, g * g * 0.85f); }
+				o *= 1.0f - al[k];
+				if (o <= 0.0f) continue;
+				ol[k] = o;
+				std::uint8_t* q = &out.bgr[k * 3];
+				for (int c = 0; c < 3; ++c) q[c] = static_cast<std::uint8_t>(q[c] + (col[c] - q[c]) * o);
+			}
+			SKSE::log::info("Photo: outline style {} colour {} size {}", g_fxOl, g_fxOc, g_fxOz);
+		}
+		// 3) sticker: her (and the outline) on a see-through background, cut close
+		if (g_fxStk) {
+			int x0 = w, y0 = h, x1 = -1, y1 = -1;
+			const auto alpha = [&](std::size_t k) { return (std::max)(al[k], ol.empty() ? 0.0f : ol[k]); };
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+					if (alpha(static_cast<std::size_t>(y) * w + x) > 0.0f) { x0 = (std::min)(x0, x); x1 = (std::max)(x1, x); y0 = (std::min)(y0, y); y1 = (std::max)(y1, y); }
+			if (x1 >= x0) {
+				x0 = (std::max)(0, x0 - 4); y0 = (std::max)(0, y0 - 4); x1 = (std::min)(w - 1, x1 + 4); y1 = (std::min)(h - 1, y1 + 4);
+				g_stkW = x1 - x0 + 1;
+				g_stkH = y1 - y0 + 1;
+				g_stk.assign(static_cast<std::size_t>(g_stkW) * g_stkH * 4, 0);
+				for (int y = y0; y <= y1; ++y)
+					for (int x = x0; x <= x1; ++x) {
+						const std::size_t k = static_cast<std::size_t>(y) * w + x;
+						const float        A = alpha(k);
+						if (A <= 0.0f) continue;
+						// her own colours from shot B (no frame in front of her), the outline from the picture
+						const std::uint8_t* src = al[k] >= 0.5f ? &b.bgr[k * 3] : &out.bgr[k * 3];
+						std::uint8_t*       q = &g_stk[(static_cast<std::size_t>(y - y0) * g_stkW + (x - x0)) * 4];
+						q[0] = src[0]; q[1] = src[1]; q[2] = src[2];
+						q[3] = static_cast<std::uint8_t>(A * 255.0f + 0.5f);
+					}
+			}
+		}
+	}
 
 	// character pixels (depth near the head or nearer) from B, the rest from A; 1-pixel soft edge
 	void PopComposite(Img& a_b)
@@ -671,6 +829,7 @@ namespace
 			}
 		}
 		SKSE::log::info("Photo: character found ({:.1f}% of the picture)", 100.0 * n / mask.size());
+		if (n > 0) PhotoFx(out, a, a_b, mask);
 		a_b = std::move(out);
 	}
 
@@ -822,7 +981,16 @@ namespace
 			std::copy(std::begin(g_rect), std::end(g_rect), rect);
 		}
 		const int mode = g_copyMode;
-		std::thread([img = std::move(img), path, crop, mode, r0 = rect[0], r1 = rect[1], r2 = rect[2], r3 = rect[3]]() mutable {
+		std::vector<std::uint8_t> stk;
+		const int                 sw = g_stkW, sh = g_stkH;
+		stk.swap(g_stk);
+		g_stkW = g_stkH = 0;
+		std::thread([img = std::move(img), path, crop, mode, r0 = rect[0], r1 = rect[1], r2 = rect[2], r3 = rect[3], stk = std::move(stk), sw, sh]() mutable {
+			if (!stk.empty()) {
+				std::wstring sp = path.size() > 4 ? path.substr(0, path.size() - 4) : path;
+				if (WritePngBGRA(sp + L" (sticker).png", stk, sw, sh)) SKSE::log::info("Photo sticker saved ({}x{})", sw, sh);
+				else SKSE::log::warn("Photo: could not write the sticker");
+			}
 			int x0 = 0, y0 = 0, x1 = img.w, y1 = img.h;
 			if (r0 >= 0.0f) {  // the crop look's window, measured by the menu: frames inside it stay whole
 				x0 = std::clamp(static_cast<int>(std::ceil(r0 * img.w)), 0, img.w - 1);
@@ -935,6 +1103,14 @@ namespace Photo
 		g_popObj = nullptr;
 		g_popCul.clear();
 		g_popStage = 1;
+	}
+	void SetPhotoFx(int a_bg, int a_outline, int a_colour, int a_size, bool a_sticker)
+	{
+		g_fxBg = std::clamp(a_bg, 0, 5);
+		g_fxOl = std::clamp(a_outline, 0, 3);
+		g_fxOc = std::clamp(a_colour, 0, 9);
+		g_fxOz = std::clamp(a_size, 1, 10);
+		g_fxStk = a_sticker;
 	}
 	void SetPopActor(void* a_3d) { g_popObj = RE::NiPointer<RE::NiAVObject>(static_cast<RE::NiAVObject*>(a_3d)); }
 	void SetPopGround(float a_z)
