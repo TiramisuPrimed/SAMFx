@@ -243,7 +243,8 @@ namespace
 		a_pts.clear();
 		a_far = 0.0f;
 		int odd = 0;
-		std::string oddNames;
+		std::string oddNames, farExtraName;
+		float farExtra = 0.0f;
 		std::function<void(RE::NiAVObject*, int, RE::NiAVObject*, RE::NiAVObject*)> walk = [&](RE::NiAVObject* a_o, int a_depth, RE::NiAVObject* a_parent, RE::NiAVObject* a_npc) {
 			if (!a_o || a_depth > 64) return;
 			const char* nm = a_o->name.c_str();
@@ -256,6 +257,10 @@ namespace
 			if (extra && a_npc && a_o->world.translate.GetDistance(a_npc->world.translate) > 150.0f) {
 				extra = false;
 				if (++odd <= 6) oddNames += std::string(oddNames.empty() ? "" : ", ") + nm;
+			}
+			if (extra && a_npc) {
+				const float farD = a_o->world.translate.GetDistance(a_npc->world.translate);
+				if (farD > farExtra) { farExtra = farD; farExtraName = std::string(nm) + " (off " + a_npc->name.c_str() + ")"; }
 			}
 			if (npc || extra) {
 				const RE::NiPoint3 w = a_o->world.translate;
@@ -295,6 +300,7 @@ namespace
 		};
 		walk(ref->Get3D(), 0, nullptr, nullptr);
 		if (a_info && odd) SKSE::log::info("Photo: {} nodes left out (too far from the body), e.g. {}", odd, oddNames);
+		if (a_info && farExtra > 0.0f) SKSE::log::info("Photo: farthest attached node {:.0f} units from the body: {}", farExtra, farExtraName);
 		return !a_pts.empty();
 	}
 
@@ -797,7 +803,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.32"); }
+		void Call(Params& p) override { RetString(p, "1.33"); }
 	};
 
 	// ---- Take Photo hotkey (Shift+X by default), works on every SAM page while SAM is open ----
@@ -968,7 +974,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.32 loaded");
+	SKSE::log::info("SAMFx 1.33 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());

@@ -436,7 +436,11 @@ namespace
 			const std::size_t k = static_cast<std::size_t>(y) * w + x;
 			if (pass[k] && !mask[k]) { mask[k] = 1; stack.push_back(static_cast<int>(k)); }
 		};
-		for (auto& [px, py] : g_popPts) {
+		const bool haveInfo = g_popPtD.size() == g_popPts.size() * 9;
+		for (std::size_t si = 0; si < g_popPts.size(); ++si) {
+			if (haveInfo && g_popPtD[si * 9 + 8] < 0.5f) continue;  // only body bones start the fill: wings and tails join
+			                                                          // in through her, a stray helper node on the floor can't
+			const auto [px, py] = g_popPts[si];
 			const int cx = int(px * w), cy = int(py * h);
 			for (int dy = -3; dy <= 3; ++dy)
 				for (int dx = -3; dx <= 3; ++dx) seed(cx + dx, cy + dy);
