@@ -62,7 +62,7 @@ namespace
 	RE::NiPointer<RE::NiAVObject>        g_popObj;                        // the character's 3D: hidden for one extra frame
 	std::vector<float>                   g_popCul;                        // closeness with the character hidden
 	int                                  g_depthRev = -1;                 // depth direction found in shot A (-1 unknown)
-	bool                                 g_popObjWasCulled = false;
+	std::vector<std::pair<RE::NiPointer<RE::NiAVObject>, bool>> g_popHidden;  // her meshes hidden for the extra frame
 
 	template <class T>
 	bool IsCulled(T* a_o)
@@ -73,9 +73,25 @@ namespace
 	template <class T>
 	void SetCulled(T* a_o, bool a_on)
 	{
-		if constexpr (requires { a_o->SetAppCulled(a_on); }) a_o->SetAppCulled(a_on);
-		else if (a_on) a_o->GetFlags().set(RE::NiAVObject::Flag::kHidden);
-		else a_o->GetFlags().reset(RE::NiAVObject::Flag::kHidden);
+		a_o->SetAppCulled(a_on);
+	}
+	// hide every mesh of the character (the game sets the root's own flag again each frame, the meshes it leaves alone)
+	void HideMeshes(RE::NiAVObject* a_o, int a_depth = 0)
+	{
+		if (!a_o || a_depth > 64) return;
+		if (a_o->AsGeometry()) {
+			g_popHidden.emplace_back(RE::NiPointer<RE::NiAVObject>(a_o), IsCulled(a_o));
+			SetCulled(a_o, true);
+			return;
+		}
+		if (auto* n = a_o->AsNode())
+			for (auto& c : n->GetChildren()) HideMeshes(c.get(), a_depth + 1);
+	}
+	void ShowMeshes()
+	{
+		for (auto& [o, was] : g_popHidden)
+			if (o) SetCulled(o.get(), was);
+		g_popHidden.clear();
 	}            // no depth: keep shot B (backdrop hides the character in A)
 	std::atomic<int> g_popDepth{ 30 };  // how far behind the farthest bone still counts as the character (game units)
 
@@ -397,15 +413,31 @@ namespace
 		std::vector<std::uint8_t> pass(static_cast<std::size_t>(w) * h);
 		// Best: the same view once more with the character hidden. Whatever got farther away there was her -
 		// exactly her, with wings, tail, hair and weapons, and never the floor or a wall she touches.
-		const bool diff = g_popCul.size() == g_popC.size();
+		bool diff = g_popCul.size() == g_popC.size();
 		if (diff) {
 			std::size_t n = 0;
 			for (std::size_t k = 0; k < pass.size(); ++k) {
 				pass[k] = g_popC[k] > g_popCul[k] * 1.01f + 1e-6f ? 1 : 0;
 				n += pass[k];
 			}
-			SKSE::log::info("Photo: character measured with her hidden for a frame ({:.1f}% of the picture)", 100.0 * n / pass.size());
-		} else
+			// check: her body bones must have changed there (else hiding her didn't work - use the old way)
+			std::size_t on = 0, all = 0;
+			const bool  info = g_popPtD.size() == g_popPts.size() * 9;
+			for (std::size_t i = 0; i < g_popPts.size(); ++i) {
+				if (info && g_popPtD[i * 9 + 8] < 0.5f) continue;
+				const int bx = int(g_popPts[i].first * w), by = int(g_popPts[i].second * h);
+				if (bx < 0 || by < 0 || bx >= w || by >= h) continue;
+				++all;
+				on += pass[static_cast<std::size_t>(by) * w + bx];
+			}
+			SKSE::log::info("Photo: character measured with her hidden for a frame ({:.1f}% of the picture, {} of {} body bones)",
+				100.0 * n / pass.size(), on, all);
+			if (all == 0 || on * 4 < all) {
+				SKSE::log::warn("Photo: hiding the character did not work - using the skeleton instead");
+				diff = false;
+			}
+		}
+		if (!diff)
 			for (std::size_t k = 0; k < pass.size(); ++k) pass[k] = g_popC[k] >= th ? 1 : 0;
 		// The character is the skeleton plus a little around it: every bone is a capsule from its parent bone,
 		// as wide as body, hair and clothes reach there (small for hands and feet). Inside it a pixel may only be a
@@ -738,7 +770,7 @@ namespace
 		}
 		if (g_popStage == 4) {  // the extra frame with the character hidden: only its depth is used
 			if (ok) g_popCul = ReadDepth(dev, ctx, img.w, img.h);
-			if (g_popObj) SetCulled(g_popObj.get(), g_popObjWasCulled);  // always show her again
+			ShowMeshes();  // always show her again
 			g_popObj = nullptr;
 		}
 		if (resolved) resolved->Release();
@@ -759,8 +791,9 @@ namespace
 		}
 		if (g_popStage == 3 && g_popObj && !g_popC.empty()) {  // shot B: keep it, hide her and wait for one more frame
 			g_popB = std::move(img);
-			g_popObjWasCulled = IsCulled(g_popObj.get());
-			SetCulled(g_popObj.get(), true);
+			g_popHidden.clear();
+			HideMeshes(g_popObj.get());
+			SKSE::log::info("Photo: {} meshes of the character hidden for one frame", g_popHidden.size());
 			g_popStage = 4;
 			g_delay = 2;
 			g_pending = true;
