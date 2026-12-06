@@ -283,7 +283,9 @@ namespace
 								pd = cam->world.translate.GetDistance(a_parent->world.translate);
 							}
 						}
-						a_info->insert(a_info->end(), { d, w.x, w.y, w.z, reach, px, 1.0f - py, pd, npc ? 1.0f : 0.0f });
+						const std::string ln = npc ? Lower(nm) : std::string();
+						const bool        foot = npc && (ln.find("toe") != std::string::npos || ln.find("foot") != std::string::npos);
+						a_info->insert(a_info->end(), { d, w.x, w.y, w.z, reach, px, 1.0f - py, pd, npc ? (foot ? 2.0f : 1.0f) : 0.0f });
 					}
 					// the bone nearest the middle of the screen: stand-in for the head when the head is out of the picture
 					const float c = (x - 0.5f) * (x - 0.5f) + (0.5f - y) * (0.5f - y);
@@ -804,7 +806,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.34"); }
+		void Call(Params& p) override { RetString(p, "1.35"); }
 	};
 
 	// ---- Take Photo hotkey (Shift+X by default), works on every SAM page while SAM is open ----
@@ -975,7 +977,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.34 loaded");
+	SKSE::log::info("SAMFx 1.35 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());

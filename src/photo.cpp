@@ -402,10 +402,22 @@ namespace
 				K = ks[ks.size() * 9 / 10];
 			}
 			std::vector<float> lim(pass.size(), 0.0f);
+			int                empty = 0;
+			const int          er = (std::max)(2, w / 500);
 			for (std::size_t i = 0; i < nb; ++i) {
 				const float reach = I(i, 4), d1 = I(i, 0), d0 = I(i, 7);
 				if (reach <= 0.0f || d1 <= 0.0f || d0 <= 0.0f) continue;
 				const float x1 = g_popPts[i].first * w, y1 = g_popPts[i].second * h;
+				// a wing / tail / physics bone with nothing drawn at it (the skeleton has wing bones even without
+				// wings): only the background shows there, so it gets no tube
+				if (I(i, 8) < 0.5f) {
+					const int ex = int(x1), ey = int(y1);
+					float     cm = 0.0f;
+					for (int yy = (std::max)(0, ey - er); yy <= (std::min)(h - 1, ey + er); ++yy)
+						for (int xx = (std::max)(0, ex - er); xx <= (std::min)(w - 1, ex + er); ++xx)
+							cm = (std::max)(cm, g_popC[static_cast<std::size_t>(yy) * w + xx]);
+					if (cm < head * g_popDist / (d1 + 15.0f)) { ++empty; continue; }
+				}
 				float       x0 = I(i, 5) * w, y0 = I(i, 6) * h;
 				if (std::hypot(x0 - x1, y0 - y1) > 0.6f * (std::max)(w, h)) { x0 = x1; y0 = y1; }  // implausibly long: no tube
 				const float r = K * reach / (std::min)(d0, d1);  // widest end, in pixels
@@ -428,6 +440,7 @@ namespace
 			std::size_t cut = 0;
 			for (std::size_t k = 0; k < pass.size(); ++k)
 				if (pass[k] && (lim[k] <= 0.0f || g_popC[k] < lim[k])) { pass[k] = 0; ++cut; }
+			if (empty) SKSE::log::info("Photo: {} attached bones with nothing drawn at them skipped", empty);
 			SKSE::log::info("Photo: {:.1f}% of the picture left out as background around the character", 100.0 * cut / pass.size());
 
 			// The ground: nothing below the floor she stands on is part of her, however close it is to her feet.
@@ -509,8 +522,18 @@ namespace
 					SKSE::log::info("Photo: ground not used (skeleton fit {}, error {:.1f})", solved ? "ok" : "failed", err);
 				} else {
 					// the ground is where she stands - but never above her lowest bone (a pose off the ground, a sunk position)
-					const float  ground = (std::min)(g_popGround, minBone - 2.0f);
+					// standing (or kneeling) - the feet are the lowest part: the floor is right under the toes.
+					// Otherwise (lying, sitting, wings hanging lower) only below the ground she was placed on.
+					float footMin = 1e9f, allMin = 1e9f;
+					for (std::size_t i = 0; i < nb; ++i) {
+						allMin = (std::min)(allMin, I(i, 3));
+						if (I(i, 8) > 1.5f) footMin = (std::min)(footMin, I(i, 3));
+					}
+					const bool   onFeet = footMin < 1e8f && footMin <= allMin + 3.0f;
+					const float  ground = onFeet ? footMin - 3.5f : (std::min)(g_popGround, minBone - 2.0f);
 					const double cutZ = ground + 1.5;
+					SKSE::log::info("Photo: placed at height {:.1f}, lowest toe {:.1f}, lowest bone {:.1f}{}", g_popGround,
+						footMin < 1e8f ? footMin : 0.0f, allMin, onFeet ? " - standing" : "");
 					std::size_t  low = 0;
 					for (std::size_t k = 0; k < pass.size(); ++k) {
 						if (!pass[k]) continue;
