@@ -56,7 +56,9 @@ namespace
 	float            g_popFar = 0.0f;                                     // farthest skeleton bone from the camera
 	std::vector<std::pair<float, float>> g_popPts;                        // skeleton bones on screen: seeds for the fill
 	std::vector<float>                   g_popPtD;                        // ...and each bone's distance from the camera
-	bool                                 g_popPreferB = false;            // no depth: keep shot B (backdrop hides the character in A)
+	bool                                 g_popPreferB = false;
+	float                                g_popGround = 0.0f;              // height (world Z) of the ground the character stands on
+	bool                                 g_popGroundOk = false;            // no depth: keep shot B (backdrop hides the character in A)
 	std::atomic<int> g_popDepth{ 30 };  // how far behind the farthest bone still counts as the character (game units)
 
 	void CursorVisible(bool a_on)
@@ -427,6 +429,104 @@ namespace
 			for (std::size_t k = 0; k < pass.size(); ++k)
 				if (pass[k] && (lim[k] <= 0.0f || g_popC[k] < lim[k])) { pass[k] = 0; ++cut; }
 			SKSE::log::info("Photo: {:.1f}% of the picture left out as background around the character", 100.0 * cut / pass.size());
+
+			// The ground: nothing below the floor she stands on is part of her, however close it is to her feet.
+			// Every pixel's height in the world follows from its depth and place on screen; how exactly is
+			// fitted to the body bones, whose heights are known.
+			if (g_popGroundOk) {
+				const auto viewZ = [&](float a_d, float a_x, float a_y) {  // distance from the camera -> depth along the view
+					const float ux = (a_x - 0.5f * w) / K, uy = (a_y - 0.5f * h) / K;
+					return a_d / std::sqrt(1.0f + ux * ux + uy * uy);
+				};
+				// closeness x depth is about constant: measure it at hands and feet, where the skin is right at the bone
+				const float        sHead = head * viewZ(g_popDist, static_cast<float>(hx), static_cast<float>(hy));
+				std::vector<float> ss;
+				for (std::size_t i = 0; i < nb; ++i) {
+					if (I(i, 8) < 0.5f || I(i, 4) != 10.0f) continue;
+					const int bx = int(g_popPts[i].first * w), by = int(g_popPts[i].second * h);
+					if (bx < 0 || by < 0 || bx >= w || by >= h) continue;
+					const float c = g_popC[static_cast<std::size_t>(by) * w + bx];
+					if (c <= 0.0f) continue;
+					const float s = c * viewZ(I(i, 0), static_cast<float>(bx), static_cast<float>(by));
+					if (s > sHead * 0.8f && s < sHead * 1.25f) ss.push_back(s);  // not hidden behind something
+				}
+				float S = sHead;
+				if (ss.size() >= 4) {
+					std::nth_element(ss.begin(), ss.begin() + ss.size() / 2, ss.end());
+					S = ss[ss.size() / 2];
+				}
+				// height = a*X + b*Y + c*Z + e, with X, Y, Z the bone's place seen from the camera (least squares)
+				double      A[4][5] = {};
+				int         nfit = 0;
+				float       minBone = 1e9f;
+				const auto  feat = [&](float a_x, float a_y, float a_z, double* a_f) {
+                    a_f[0] = (a_x - 0.5f * w) * a_z / K;
+                    a_f[1] = (a_y - 0.5f * h) * a_z / K;
+                    a_f[2] = a_z;
+                    a_f[3] = 1.0;
+				};
+				for (std::size_t i = 0; i < nb; ++i) {
+					if (I(i, 8) < 0.5f) continue;
+					const float bx = g_popPts[i].first * w, by = g_popPts[i].second * h;
+					double      f[4];
+					feat(bx, by, viewZ(I(i, 0), bx, by), f);
+					for (int r = 0; r < 4; ++r) {
+						for (int c = 0; c < 4; ++c) A[r][c] += f[r] * f[c];
+						A[r][4] += f[r] * I(i, 3);
+					}
+					minBone = (std::min)(minBone, I(i, 3));
+					++nfit;
+				}
+				bool solved = nfit >= 12;
+				for (int c = 0; c < 4 && solved; ++c) {  // Gauss-Jordan with pivoting
+					int piv = c;
+					for (int r = c + 1; r < 4; ++r)
+						if (std::abs(A[r][c]) > std::abs(A[piv][c])) piv = r;
+					if (std::abs(A[piv][c]) < 1e-9) { solved = false; break; }
+					for (int k = 0; k < 5; ++k) std::swap(A[c][k], A[piv][k]);
+					for (int r = 0; r < 4; ++r) {
+						if (r == c) continue;
+						const double m = A[r][c] / A[c][c];
+						for (int k = c; k < 5; ++k) A[r][k] -= m * A[c][k];
+					}
+				}
+				double co[4] = {};
+				if (solved)
+					for (int r = 0; r < 4; ++r) co[r] = A[r][4] / A[r][r];
+				double err = 0.0;
+				if (solved) {
+					for (std::size_t i = 0; i < nb; ++i) {
+						if (I(i, 8) < 0.5f) continue;
+						const float bx = g_popPts[i].first * w, by = g_popPts[i].second * h;
+						double      f[4];
+						feat(bx, by, viewZ(I(i, 0), bx, by), f);
+						const double e = co[0] * f[0] + co[1] * f[1] + co[2] * f[2] + co[3] - I(i, 3);
+						err += e * e;
+					}
+					err = std::sqrt(err / nfit);
+				}
+				if (!solved || err > 4.0) {
+					SKSE::log::info("Photo: ground not used (skeleton fit {}, error {:.1f})", solved ? "ok" : "failed", err);
+				} else {
+					// the ground is where she stands - but never above her lowest bone (a pose off the ground, a sunk position)
+					const float  ground = (std::min)(g_popGround, minBone - 2.0f);
+					const double cutZ = ground + 1.5;
+					std::size_t  low = 0;
+					for (std::size_t k = 0; k < pass.size(); ++k) {
+						if (!pass[k]) continue;
+						const float c = g_popC[k];
+						if (c <= 0.0f) continue;
+						double f[4];
+						feat(static_cast<float>(k % w), static_cast<float>(k / w), S / c, f);
+						if (co[0] * f[0] + co[1] * f[1] + co[2] * f[2] + co[3] < cutZ) {
+							pass[k] = 0;
+							++low;
+						}
+					}
+					SKSE::log::info("Photo: ground at {:.0f} (fit error {:.1f}, scale {:.3f}): {:.1f}% of the picture below it left out",
+						ground, err, S / sHead, 100.0 * low / pass.size());
+				}
+			}
 		}
 		// ...but only what is connected on screen to the skeleton: walls or pillars beside the character stay out
 		std::vector<std::uint8_t> mask(pass.size(), 0);
@@ -720,7 +820,13 @@ namespace Photo
 		g_popDist = a_dist;
 		g_popFar = a_far;
 		g_popPts = std::move(a_pts);
+		g_popGroundOk = false;
 		g_popStage = 1;
+	}
+	void SetPopGround(float a_z)
+	{
+		g_popGround = a_z;
+		g_popGroundOk = true;
 	}
 	int  PopStage() { return g_popStage; }
 	void PopShotB()

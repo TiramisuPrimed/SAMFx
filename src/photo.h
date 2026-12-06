@@ -27,6 +27,8 @@ namespace Photo
 	// a_preferB: if the character can't be found, save the second shot (Backdrop) instead of the first (Pop-out)
 	void SetPop(float a_x, float a_y, float a_dist, float a_far, std::vector<std::pair<float, float>> a_pts, bool a_preferB,
 		std::vector<float> a_ptDist = {});
+	// height (world Z) of the ground under the character: the floor below it stays out of the Pop-out. Call after SetPop.
+	void SetPopGround(float a_z);
 	int  PopStage();
 	void PopShotB();
 	void SetPopDepth(int a_units);
