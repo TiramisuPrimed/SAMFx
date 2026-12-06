@@ -378,7 +378,7 @@ namespace
 		// as wide as body, hair and clothes reach there (small for hands and feet). Inside it a pixel may only be a
 		// little behind that bone. So a pillar the hand rests on, the floor under the feet or a tree right behind
 		// the head stay out, even when they are as near as the character.
-		constexpr std::size_t kInfo = 8;
+		constexpr std::size_t kInfo = 9;
 		const std::size_t     nb = g_popPts.size();
 		if (nb && g_popPtD.size() == nb * kInfo) {
 			auto        I = [&](std::size_t i, std::size_t f) { return g_popPtD[i * kInfo + f]; };
@@ -390,7 +390,7 @@ namespace
 				for (std::size_t j = i + step; j < nb; j += step) {
 					const float wx = I(i, 1) - I(j, 1), wy = I(i, 2) - I(j, 2), wz = I(i, 3) - I(j, 3);
 					const float wd = std::sqrt(wx * wx + wy * wy + wz * wz);
-					if (wd < 15.0f) continue;
+					if (wd < 15.0f || I(i, 8) < 0.5f || I(j, 8) < 0.5f) continue;   // body bones only: physics nodes can sit oddly
 					const float pd = std::hypot((g_popPts[i].first - g_popPts[j].first) * w, (g_popPts[i].second - g_popPts[j].second) * h);
 					ks.push_back(pd * 0.5f * (I(i, 0) + I(j, 0)) / wd);
 				}
@@ -399,7 +399,7 @@ namespace
 				std::sort(ks.begin(), ks.end());
 				K = ks[ks.size() * 9 / 10];
 			}
-			std::vector<float> best(pass.size(), 1e30f), lim(pass.size(), 0.0f);
+			std::vector<float> lim(pass.size(), 0.0f);
 			for (std::size_t i = 0; i < nb; ++i) {
 				const float reach = I(i, 4), d1 = I(i, 0), d0 = I(i, 7);
 				if (reach <= 0.0f || d1 <= 0.0f || d0 <= 0.0f) continue;
@@ -415,9 +415,11 @@ namespace
 						const float dx = x - (x0 + t * sx), dy = y - (y0 + t * sy), dd = dx * dx + dy * dy;
 						const float bd = d0 + t * (d1 - d0), rr = K * reach / bd;
 						const std::size_t k = static_cast<std::size_t>(y) * w + x;
-						if (dd > rr * rr || dd >= best[k]) continue;
-						best[k] = dd;
-						lim[k] = head * g_popDist / (bd + margin);  // closeness of a surface 'margin' behind the bone
+						if (dd > rr * rr) continue;
+						// several tubes can cover a pixel (body, hair, wings): the most lenient one counts, so a bone
+						// sitting in front of the body never cuts holes into it
+						const float L = head * g_popDist / (bd + margin);  // closeness of a surface 'margin' behind the bone
+						if (lim[k] <= 0.0f || L < lim[k]) lim[k] = L;
 					}
 			}
 			std::size_t cut = 0;

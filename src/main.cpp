@@ -223,15 +223,15 @@ namespace
 		const std::string n = Lower(a_name);
 		auto has = [&](const char* s) { return n.find(s) != std::string::npos; };
 		if (n.empty() || has("camera") || has("root") || has("cam3") || has("cam1")) return 0.0f;
-		if (has("wing")) return 35.0f;
-		if (has("tail")) return 22.0f;
+		if (has("wing")) return 60.0f;
+		if (has("tail")) return 30.0f;
 		if (has("weapon") || has("sword") || has("shield") || has("quiver") || has("bow") || has("dagger") || has("axe") ||
 			has("mace") || has("staff"))
 			return 15.0f;
 		return 25.0f;
 	}
 	// skeleton bones on screen (0..1 from the top left) and the farthest bone's distance - for Pop-out / Backdrop.
-	// a_info gets 8 numbers per bone on screen: distance, world x/y/z, reach, parent bone screen x/y, parent distance
+	// a_info gets 9 numbers per bone on screen: distance, world x/y/z, reach, parent bone screen x/y, parent distance, body bone (1/0)
 	bool SkeletonScreen(const std::string& a_name, std::vector<std::pair<float, float>>& a_pts, float& a_far,
 		float* a_refX = nullptr, float* a_refY = nullptr, float* a_refDist = nullptr, std::vector<float>* a_info = nullptr)
 	{
@@ -268,7 +268,7 @@ namespace
 								pd = cam->world.translate.GetDistance(a_parent->world.translate);
 							}
 						}
-						a_info->insert(a_info->end(), { d, w.x, w.y, w.z, reach, px, 1.0f - py, pd });
+						a_info->insert(a_info->end(), { d, w.x, w.y, w.z, reach, px, 1.0f - py, pd, npc ? 1.0f : 0.0f });
 					}
 					// the bone nearest the middle of the screen: stand-in for the head when the head is out of the picture
 					const float c = (x - 0.5f) * (x - 0.5f) + (0.5f - y) * (0.5f - y);
@@ -786,7 +786,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.30"); }
+		void Call(Params& p) override { RetString(p, "1.31"); }
 	};
 
 	// ---- Take Photo hotkey (Shift+X by default), works on every SAM page while SAM is open ----
@@ -957,7 +957,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.30 loaded");
+	SKSE::log::info("SAMFx 1.31 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());
