@@ -242,25 +242,35 @@ namespace
 		if (!ref || !cam || !ref->Get3D()) return false;
 		a_pts.clear();
 		a_far = 0.0f;
-		std::function<void(RE::NiAVObject*, int, RE::NiAVObject*)> walk = [&](RE::NiAVObject* a_o, int a_depth, RE::NiAVObject* a_parent) {
+		int odd = 0;
+		std::string oddNames;
+		std::function<void(RE::NiAVObject*, int, RE::NiAVObject*, RE::NiAVObject*)> walk = [&](RE::NiAVObject* a_o, int a_depth, RE::NiAVObject* a_parent, RE::NiAVObject* a_npc) {
 			if (!a_o || a_depth > 64) return;
 			const char* nm = a_o->name.c_str();
 			RE::NiAVObject* nextParent = a_parent;
+			RE::NiAVObject* nextNpc = a_npc;
 			const bool npc = nm && std::strncmp(nm, "NPC ", 4) == 0;
 			// anything hanging off the skeleton counts too (wings, tails, physics bones), but only nodes, not meshes
-			const bool extra = !npc && nm && a_parent && a_o->AsNode() && ExtraReach(nm) > 0.0f;
+			bool extra = !npc && nm && a_parent && a_o->AsNode() && ExtraReach(nm) > 0.0f;
+			// a node far away from the body bone it hangs off is not part of the body (helper nodes, odd placements)
+			if (extra && a_npc && a_o->world.translate.GetDistance(a_npc->world.translate) > 150.0f) {
+				extra = false;
+				if (++odd <= 6) oddNames += std::string(oddNames.empty() ? "" : ", ") + nm;
+			}
 			if (npc || extra) {
 				const RE::NiPoint3 w = a_o->world.translate;
 				const float        d = cam->world.translate.GetDistance(w);
 				const float        reach = npc ? BoneReach(nm) : ExtraReach(nm);
 				if (reach > 0.0f) nextParent = a_o;
+				if (npc && reach > 0.0f) nextNpc = a_o;
 				a_far = (std::max)(a_far, d);
 				float x = -1.0f, y = -1.0f;
 				if (Project(cam, w, x, y) && x >= 0.0f && x <= 1.0f && y >= 0.0f && y <= 1.0f) {
 					a_pts.emplace_back(x, 1.0f - y);
 					if (a_info) {
 						float px = x, py = y, pd = d;  // parent bone (the capsule runs from it to this bone)
-						if (a_parent) {
+						// a long jump from the parent (more than a bone's length) gets no tube, only a round patch
+						if (a_parent && (npc || w.GetDistance(a_parent->world.translate) < 80.0f)) {
 							float qx = -1.0f, qy = -1.0f;
 							if (Project(cam, a_parent->world.translate, qx, qy)) {
 								px = qx;
@@ -281,9 +291,10 @@ namespace
 				}
 			}
 			if (auto* n = a_o->AsNode())
-				for (auto& c : n->GetChildren()) walk(c.get(), a_depth + 1, nextParent);
+				for (auto& c : n->GetChildren()) walk(c.get(), a_depth + 1, nextParent, nextNpc);
 		};
-		walk(ref->Get3D(), 0, nullptr);
+		walk(ref->Get3D(), 0, nullptr, nullptr);
+		if (a_info && odd) SKSE::log::info("Photo: {} nodes left out (too far from the body), e.g. {}", odd, oddNames);
 		return !a_pts.empty();
 	}
 
@@ -786,7 +797,7 @@ namespace
 	class VersionFn : public RE::GFxFunctionHandler
 	{
 	public:
-		void Call(Params& p) override { RetString(p, "1.31"); }
+		void Call(Params& p) override { RetString(p, "1.32"); }
 	};
 
 	// ---- Take Photo hotkey (Shift+X by default), works on every SAM page while SAM is open ----
@@ -957,7 +968,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	SKSE::log::info("SAMFx 1.31 loaded");
+	SKSE::log::info("SAMFx 1.32 loaded");
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());

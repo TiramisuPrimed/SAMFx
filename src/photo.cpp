@@ -404,7 +404,8 @@ namespace
 				const float reach = I(i, 4), d1 = I(i, 0), d0 = I(i, 7);
 				if (reach <= 0.0f || d1 <= 0.0f || d0 <= 0.0f) continue;
 				const float x1 = g_popPts[i].first * w, y1 = g_popPts[i].second * h;
-				const float x0 = I(i, 5) * w, y0 = I(i, 6) * h;
+				float       x0 = I(i, 5) * w, y0 = I(i, 6) * h;
+				if (std::hypot(x0 - x1, y0 - y1) > 0.6f * (std::max)(w, h)) { x0 = x1; y0 = y1; }  // implausibly long: no tube
 				const float r = K * reach / (std::min)(d0, d1);  // widest end, in pixels
 				const int   bx0 = (std::max)(0, int((std::min)(x0, x1) - r)), bx1 = (std::min)(w - 1, int((std::max)(x0, x1) + r));
 				const int   by0 = (std::max)(0, int((std::min)(y0, y1) - r)), by1 = (std::min)(h - 1, int((std::max)(y0, y1) + r));
