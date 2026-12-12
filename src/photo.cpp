@@ -63,6 +63,7 @@ namespace
 	// photo effects that need the character's outline: background look, outline / glow, sticker
 	int                                  g_fxBg = 0, g_fxOl = 0, g_fxOc = 0, g_fxOz = 4;
 	bool                                 g_fxStk = false;
+	int                                  g_fxRim = 0, g_fxRimC = 0, g_fxRimW = 3, g_fxSpl = 0, g_fxDe = 0, g_fxRef = 0;
 	std::vector<std::uint8_t>            g_stk;                           // sticker pixels (BGRA), cut to her
 	int                                  g_stkW = 0, g_stkH = 0;
 	RE::NiPointer<RE::NiAVObject>        g_popObj;                        // the character's 3D: hidden for one extra frame
@@ -427,7 +428,7 @@ namespace
 	// a: shot A (with every overlay), b: shot B (frames hidden), out: the composite, mask: her pixels
 	void PhotoFx(Img& out, const Img& a, const Img& b, const std::vector<std::uint8_t>& mask)
 	{
-		if (!g_fxBg && !g_fxOl && !g_fxStk) return;
+		if (!g_fxBg && !g_fxOl && !g_fxStk && !g_fxRim && !g_fxSpl && !g_fxDe && !g_fxRef) return;
 		const int w = out.w, h = out.h;
 		const std::size_t N = static_cast<std::size_t>(w) * h;
 		std::vector<float> al(N, 0.0f);  // how much of a pixel is her (soft edge)
@@ -438,8 +439,189 @@ namespace
 					for (int xx = (std::max)(0, x - 1); xx <= (std::min)(w - 1, x + 1); ++xx, ++t) c += mask[static_cast<std::size_t>(yy) * w + xx];
 				al[static_cast<std::size_t>(y) * w + x] = float(c) / float(t);
 			}
+		// shared: does an overlay or frame cover this pixel (shot A differs a lot from shot B there)?
+		const auto overlay = [&](std::size_t k) {
+			int d = 0;
+			for (int c = 0; c < 3; ++c) d = (std::max)(d, std::abs(int(a.bgr[k * 3 + c]) - int(b.bgr[k * 3 + c])));
+			return (std::min)(1.0f, d * 4.0f / 255.0f);
+		};
+		static const std::uint8_t pal[10][3] = { { 255, 255, 255 }, { 0, 0, 0 }, { 80, 190, 240 }, { 70, 60, 230 }, { 200, 140, 255 },
+			{ 255, 90, 200 }, { 255, 140, 60 }, { 255, 230, 90 }, { 120, 230, 110 }, { 40, 160, 255 } };  // BGR
+		const float u = h / 360.0f;
+		// box blur of a float layer (sum table, any radius at the same cost)
+		const auto boxBlur = [&](const std::vector<float>& src, int r) {
+			std::vector<double> I(static_cast<std::size_t>(w + 1) * (h + 1), 0.0);
+			for (int y = 0; y < h; ++y) {
+				double row = 0.0;
+				for (int x = 0; x < w; ++x) {
+					row += src[static_cast<std::size_t>(y) * w + x];
+					I[static_cast<std::size_t>(y + 1) * (w + 1) + x + 1] = I[static_cast<std::size_t>(y) * (w + 1) + x + 1] + row;
+				}
+			}
+			std::vector<float> o(N);
+			for (int y = 0; y < h; ++y) {
+				const int ya = (std::max)(0, y - r), yb = (std::min)(h, y + r + 1);
+				for (int x = 0; x < w; ++x) {
+					const int xa = (std::max)(0, x - r), xb = (std::min)(w, x + r + 1);
+					const double sum = I[static_cast<std::size_t>(yb) * (w + 1) + xb] - I[static_cast<std::size_t>(ya) * (w + 1) + xb] -
+					                   I[static_cast<std::size_t>(yb) * (w + 1) + xa] + I[static_cast<std::size_t>(ya) * (w + 1) + xa];
+					o[static_cast<std::size_t>(y) * w + x] = static_cast<float>(sum / (double(yb - ya) * (xb - xa)));
+				}
+			}
+			return o;
+		};
+		// her box on screen
+		int bx0 = w, by0 = h, bx1 = -1, by1 = -1;
+		for (int y = 0; y < h; ++y)
+			for (int x = 0; x < w; ++x)
+				if (mask[static_cast<std::size_t>(y) * w + x]) { bx0 = (std::min)(bx0, x); bx1 = (std::max)(bx1, x); by0 = (std::min)(by0, y); by1 = (std::max)(by1, y); }
+		if (bx1 < bx0) return;
+		const auto lum = [](const std::uint8_t* p) { return 0.114f * p[0] + 0.587f * p[1] + 0.299f * p[2]; };
+
+		// A) double exposure: the scene inside her silhouette, plain paper around her
+		if (g_fxDe) {
+			// the scene: the half of the picture with less of her in it, fitted over her box
+			std::size_t mL = 0, mR = 0;
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x) (x < w / 2 ? mL : mR) += mask[static_cast<std::size_t>(y) * w + x];
+			const int   sx0 = mL <= mR ? 0 : w / 2, sw = w / 2;
+			const float bw = float(bx1 - bx0 + 1), bh = float(by1 - by0 + 1);
+			const float sc = (std::max)(bw / sw, bh / h);  // cover
+			const float ox = (sw * sc - bw) * 0.5f, oy = (h * sc - bh) * 0.5f;
+			const std::vector<float> soft = boxBlur(al, (std::max)(2, int(2.0f * u)));
+			const float paper = g_fxDe == 2 ? 0.0f : 255.0f;
+			// stretch the scene's levels (a dark night scene would vanish otherwise) and find her own range
+			float smin[3] = { 255, 255, 255 }, smax[3] = { 0, 0, 0 }, lmin = 255.0f, lmax = 0.0f;
+			for (int y = 0; y < h; y += 2)
+				for (int x = sx0; x < sx0 + sw; x += 2) {
+					const std::uint8_t* p = &b.bgr[(static_cast<std::size_t>(y) * w + x) * 3];
+					for (int c = 0; c < 3; ++c) { smin[c] = (std::min)(smin[c], float(p[c])); smax[c] = (std::max)(smax[c], float(p[c])); }
+				}
+			for (std::size_t k = 0; k < N; k += 3)
+				if (mask[k]) { const float l = lum(&b.bgr[k * 3]); lmin = (std::min)(lmin, l); lmax = (std::max)(lmax, l); }
+			const float smn = (std::min)({ smin[0], smin[1], smin[2] }), smx = (std::max)({ smax[0], smax[1], smax[2] });
+			const float sr = (std::max)(20.0f, smx - smn), lr = (std::max)(20.0f, lmax - lmin);
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x) {
+					const std::size_t k = static_cast<std::size_t>(y) * w + x;
+					const float       ov = overlay(k);
+					if (ov >= 1.0f) continue;
+					float A = soft[k];
+					if (A > 0.0f) {  // fade out towards her feet
+						const float t = (y - by0) / bh;
+						if (t > 0.7f) A *= (std::max)(0.0f, 1.0f - (t - 0.7f) / 0.3f);
+					}
+					const int sxp = std::clamp(sx0 + int((x - bx0 + ox) / sc), 0, w - 1);
+					const int syp = std::clamp(int((y - by0 + oy) / sc), 0, h - 1);
+					const std::uint8_t* sp = &b.bgr[(static_cast<std::size_t>(syp) * w + sxp) * 3];
+					const std::uint8_t* hp = &b.bgr[k * 3];
+					std::uint8_t*       q = &out.bgr[k * 3];
+					// her dark parts (eyes, hair, outline of the face) stay her, her light parts show the scene
+					const float ln = std::clamp((lum(hp) - lmin) / lr, 0.0f, 1.0f);
+					const float m = std::clamp(0.08f + 0.6f * (1.0f - ln) * (1.0f - ln) * (1.0f - ln), 0.0f, 1.0f);
+					for (int c = 0; c < 3; ++c) {
+						const float sce = std::clamp((sp[c] - smn) / sr * 255.0f, 0.0f, 255.0f);
+						const float her = g_fxDe == 2 ? hp[c] : (std::min)(255.0f, lmin + (hp[c] - lmin) * 1.0f);
+						const float in = sce + (her - sce) * m;
+						const float v = paper + (in - paper) * A;
+						q[c] = static_cast<std::uint8_t>(std::clamp(q[c] + (v - q[c]) * (1.0f - ov), 0.0f, 255.0f));
+					}
+				}
+			SKSE::log::info("Photo: double exposure {}", g_fxDe);
+		}
+
+		// B) colour splash: black and white except one colour
+		if (g_fxSpl && !g_fxDe) {
+			static const float hues[9] = { 0, 0, 30, 55, 120, 185, 225, 275, 320 };
+			const float        target = hues[std::clamp(g_fxSpl, 1, 8)];
+			for (std::size_t k = 0; k < N; ++k) {
+				const float ov = overlay(k);
+				if (ov >= 1.0f) continue;
+				std::uint8_t* q = &out.bgr[k * 3];
+				const float   B = q[0], G = q[1], R = q[2];
+				const float   mx = (std::max)({ R, G, B }), mn = (std::min)({ R, G, B }), d = mx - mn;
+				float         keep = 0.0f;
+				if (d > 1.0f && mx > 10.0f) {
+					float hu = mx == R ? 60.0f * std::fmod((G - B) / d + 6.0f, 6.0f) : mx == G ? 60.0f * ((B - R) / d + 2.0f) : 60.0f * ((R - G) / d + 4.0f);
+					float dh = std::abs(hu - target);
+					dh = (std::min)(dh, 360.0f - dh);
+					const float sat = d / mx;
+					keep = std::clamp(1.0f - (dh - 15.0f) / 20.0f, 0.0f, 1.0f) * std::clamp((sat - 0.12f) / 0.15f, 0.0f, 1.0f);
+				}
+				const float l = lum(q), wgt = (1.0f - keep) * (1.0f - ov);
+				for (int c = 0; c < 3; ++c) q[c] = static_cast<std::uint8_t>(std::clamp(q[c] + (l - q[c]) * wgt, 0.0f, 255.0f));
+			}
+			SKSE::log::info("Photo: colour splash {}", g_fxSpl);
+		}
+
+		// C) shadow on the floor behind her and / or a mirror reflection under her feet
+		if (g_fxRef && !g_fxDe) {
+			const int foot = by1;
+			const float hgt = float((std::max)(1, by1 - by0));
+			if (g_fxRef == 1 || g_fxRef == 3) {
+				std::vector<float> sh(N, 0.0f);
+				for (int y = by0; y <= by1; ++y)
+					for (int x = bx0; x <= bx1; ++x) {
+						const std::size_t k = static_cast<std::size_t>(y) * w + x;
+						if (al[k] <= 0.0f) continue;
+						const float up = float(foot - y);
+						const int   ty = foot - int(up * 0.22f), tx = x + int(up * 0.45f);
+						if (tx < 0 || tx >= w || ty < 0 || ty >= h) continue;
+						float& v = sh[static_cast<std::size_t>(ty) * w + tx];
+						v = (std::max)(v, al[k] * (1.0f - 0.5f * up / hgt));  // fainter far from the feet
+					}
+				sh = boxBlur(sh, (std::max)(2, int(1.5f * u)));
+				sh = boxBlur(sh, (std::max)(2, int(1.5f * u)));
+				for (std::size_t k = 0; k < N; ++k) {
+					const float f = sh[k] * 0.7f * (1.0f - al[k]) * (1.0f - overlay(k));
+					if (f <= 0.0f) continue;
+					std::uint8_t* q = &out.bgr[k * 3];
+					for (int c = 0; c < 3; ++c) q[c] = static_cast<std::uint8_t>(q[c] * (1.0f - f));
+				}
+			}
+			if (g_fxRef >= 2) {
+				for (int y = foot + 1; y < h; ++y) {
+					const int sy = 2 * foot - y;
+					if (sy < by0) break;
+					const float fade = 0.42f * std::pow(1.0f - float(y - foot) / hgt, 1.6f);
+					for (int x = bx0; x <= bx1; ++x) {
+						const std::size_t k = static_cast<std::size_t>(y) * w + x, ks = static_cast<std::size_t>(sy) * w + x;
+						const float       f = al[ks] * fade * (1.0f - al[k]) * (1.0f - overlay(k));
+						if (f <= 0.0f) continue;
+						std::uint8_t*       q = &out.bgr[k * 3];
+						const std::uint8_t* src = &b.bgr[ks * 3];
+						for (int c = 0; c < 3; ++c) q[c] = static_cast<std::uint8_t>(q[c] + (src[c] - q[c]) * f);
+					}
+				}
+			}
+			SKSE::log::info("Photo: shadow / reflection {}", g_fxRef);
+		}
+
+		// D) rim light: coloured light on the edge of her that faces the light
+		if (g_fxRim) {
+			const std::uint8_t* col = pal[std::clamp(g_fxRimC, 0, 9)];
+			const int           r = (std::max)(2, int(std::clamp(g_fxRimW, 1, 10) * u));
+			const std::vector<float> bm = boxBlur(al, r);
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x) {
+					const std::size_t k = static_cast<std::size_t>(y) * w + x;
+					if (al[k] <= 0.0f) continue;
+					const auto at = [&](int xx, int yy) { return (xx < 0 || yy < 0 || xx >= w || yy >= h) ? 0.0f : bm[static_cast<std::size_t>(yy) * w + xx]; };
+					float e = 0.0f;
+					if (g_fxRim == 1 || g_fxRim == 3) e = (std::max)(e, 1.0f - at(x - r, y));
+					if (g_fxRim == 2 || g_fxRim == 3) e = (std::max)(e, 1.0f - at(x + r, y));
+					if (g_fxRim == 4) e = (std::max)(e, 1.0f - at(x, y - r));
+					e = std::clamp((e - 0.25f) / 0.6f, 0.0f, 1.0f);
+					e = e * (3.0f - 2.0f * e) * al[k] * 0.9f;
+					if (e <= 0.0f) continue;
+					std::uint8_t* q = &out.bgr[k * 3];
+					for (int c = 0; c < 3; ++c) q[c] = static_cast<std::uint8_t>(255.0f - (255.0f - q[c]) * (255.0f - col[c] * e) / 255.0f);  // screen
+				}
+			SKSE::log::info("Photo: rim light {} colour {} width {}", g_fxRim, g_fxRimC, g_fxRimW);
+		}
+
 		// 1) background look: only the world changes - frames and overlays (where shot A differs a lot from shot B) stay
-		if (g_fxBg) {
+		if (g_fxBg && !g_fxDe) {
 			const auto look = [&](const std::uint8_t* p, float o[3]) {
 				const float l = 0.114f * p[0] + 0.587f * p[1] + 0.299f * p[2];
 				switch (g_fxBg) {
@@ -472,10 +654,8 @@ namespace
 		// 2) outline or glow around her (on top of the background and frames, under her)
 		std::vector<float> ol;
 		if (g_fxOl) {
-			static const std::uint8_t pal[10][3] = { { 255, 255, 255 }, { 0, 0, 0 }, { 80, 190, 240 }, { 70, 60, 230 }, { 200, 140, 255 },
-				{ 255, 90, 200 }, { 255, 140, 60 }, { 255, 230, 90 }, { 120, 230, 110 }, { 40, 160, 255 } };  // BGR
 			const std::uint8_t* col = pal[std::clamp(g_fxOc, 0, 9)];
-			const float u = h / 360.0f, sz = static_cast<float>(std::clamp(g_fxOz, 1, 10));
+			const float sz = static_cast<float>(std::clamp(g_fxOz, 1, 10));
 			const float line = (g_fxOl == 2 ? 0.6f : g_fxOl == 3 ? 0.5f : 0.0f) * sz * u;
 			const float glow = (g_fxOl == 1 || g_fxOl == 3) ? 3.0f * sz * u : 0.0f;
 			const float R = (std::max)(line + 1.0f, glow);
@@ -1134,13 +1314,20 @@ namespace Photo
 		g_popCul.clear();
 		g_popStage = 1;
 	}
-	void SetPhotoFx(int a_bg, int a_outline, int a_colour, int a_size, bool a_sticker)
+	void SetPhotoFx(const int* v, int n)
 	{
-		g_fxBg = std::clamp(a_bg, 0, 5);
-		g_fxOl = std::clamp(a_outline, 0, 3);
-		g_fxOc = std::clamp(a_colour, 0, 9);
-		g_fxOz = std::clamp(a_size, 1, 10);
-		g_fxStk = a_sticker;
+		const auto at = [&](int i, int d) { return i < n ? v[i] : d; };
+		g_fxBg = std::clamp(at(0, 0), 0, 5);
+		g_fxOl = std::clamp(at(1, 0), 0, 3);
+		g_fxOc = std::clamp(at(2, 0), 0, 9);
+		g_fxOz = std::clamp(at(3, 4), 1, 10);
+		g_fxStk = at(4, 0) != 0;
+		g_fxRim = std::clamp(at(5, 0), 0, 4);
+		g_fxRimC = std::clamp(at(6, 0), 0, 9);
+		g_fxRimW = std::clamp(at(7, 3), 1, 10);
+		g_fxSpl = std::clamp(at(8, 0), 0, 8);
+		g_fxDe = std::clamp(at(9, 0), 0, 2);
+		g_fxRef = std::clamp(at(10, 0), 0, 3);
 	}
 	void SetPopActor(void* a_3d) { g_popObj = RE::NiPointer<RE::NiAVObject>(static_cast<RE::NiAVObject*>(a_3d)); }
 	void SetPopGround(float a_z)
