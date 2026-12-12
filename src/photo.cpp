@@ -583,7 +583,7 @@ namespace
 				for (int y = foot + 1; y < h; ++y) {
 					const int sy = 2 * foot - y;
 					if (sy < by0) break;
-					const float fade = 0.42f * std::pow(1.0f - float(y - foot) / hgt, 1.6f);
+					const float fade = 0.32f * std::pow((std::max)(0.0f, 1.0f - float(y - foot) / (hgt * 0.6f)), 2.0f);
 					for (int x = bx0; x <= bx1; ++x) {
 						const std::size_t k = static_cast<std::size_t>(y) * w + x, ks = static_cast<std::size_t>(sy) * w + x;
 						const float       f = al[ks] * fade * (1.0f - al[k]) * (1.0f - overlay(k));
@@ -597,25 +597,64 @@ namespace
 			SKSE::log::info("Photo: shadow / reflection {}", g_fxRef);
 		}
 
-		// D) rim light: coloured light on the edge of her that faces the light
+		// D) rim light: light wrapping around the edge of her that faces the light, fading inwards
 		if (g_fxRim) {
 			const std::uint8_t* col = pal[std::clamp(g_fxRimC, 0, 9)];
-			const int           r = (std::max)(2, int(std::clamp(g_fxRimW, 1, 10) * u));
-			const std::vector<float> bm = boxBlur(al, r);
+			const float         R = (std::max)(3.0f, std::clamp(g_fxRimW, 1, 10) * 1.3f * u);  // how far the light reaches in
+			// distance inside her to her edge (chamfer 3-4, in thirds of a pixel)
+			const int cap = int(R * 3.0f) + 6;
+			std::vector<std::uint16_t> d(N);
+			for (std::size_t k = 0; k < N; ++k) d[k] = mask[k] ? static_cast<std::uint16_t>(cap) : 0;
 			for (int y = 0; y < h; ++y)
 				for (int x = 0; x < w; ++x) {
+					std::uint16_t& v = d[static_cast<std::size_t>(y) * w + x];
+					if (!v) continue;
+					if (x > 0) v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y) * w + x - 1] + 3));
+					if (y > 0) {
+						v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y - 1) * w + x] + 3));
+						if (x > 0) v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y - 1) * w + x - 1] + 4));
+						if (x < w - 1) v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y - 1) * w + x + 1] + 4));
+					}
+				}
+			for (int y = h - 1; y >= 0; --y)
+				for (int x = w - 1; x >= 0; --x) {
+					std::uint16_t& v = d[static_cast<std::size_t>(y) * w + x];
+					if (!v) continue;
+					if (x < w - 1) v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y) * w + x + 1] + 3));
+					if (y < h - 1) {
+						v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y + 1) * w + x] + 3));
+						if (x < w - 1) v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y + 1) * w + x + 1] + 4));
+						if (x > 0) v = (std::min)(v, static_cast<std::uint16_t>(d[static_cast<std::size_t>(y + 1) * w + x - 1] + 4));
+					}
+				}
+			// which way her edge faces: the slope of her blurred outline
+			const std::vector<float> bm = boxBlur(al, (std::max)(2, int(R * 0.6f)));
+			const auto at = [&](int xx, int yy) { return bm[static_cast<std::size_t>(std::clamp(yy, 0, h - 1)) * w + std::clamp(xx, 0, w - 1)]; };
+			const int  st = (std::max)(1, int(R * 0.3f));
+			for (int y = by0; y <= by1; ++y)
+				for (int x = bx0; x <= bx1; ++x) {
 					const std::size_t k = static_cast<std::size_t>(y) * w + x;
-					if (al[k] <= 0.0f) continue;
-					const auto at = [&](int xx, int yy) { return (xx < 0 || yy < 0 || xx >= w || yy >= h) ? 0.0f : bm[static_cast<std::size_t>(yy) * w + xx]; };
-					float e = 0.0f;
-					if (g_fxRim == 1 || g_fxRim == 3) e = (std::max)(e, 1.0f - at(x - r, y));
-					if (g_fxRim == 2 || g_fxRim == 3) e = (std::max)(e, 1.0f - at(x + r, y));
-					if (g_fxRim == 4) e = (std::max)(e, 1.0f - at(x, y - r));
-					e = std::clamp((e - 0.25f) / 0.6f, 0.0f, 1.0f);
-					e = e * (3.0f - 2.0f * e) * al[k] * 0.9f;
-					if (e <= 0.0f) continue;
+					if (!mask[k]) continue;
+					const float dist = d[k] / 3.0f;
+					if (dist >= R) continue;
+					float nx = at(x - st, y) - at(x + st, y), ny = at(x, y - st) - at(x, y + st);  // points out of her
+					const float len = std::sqrt(nx * nx + ny * ny);
+					if (len < 1e-4f) continue;
+					nx /= len;
+					ny /= len;
+					float face = 0.0f;
+					if (g_fxRim == 1 || g_fxRim == 3) face = (std::max)(face, -nx);
+					if (g_fxRim == 2 || g_fxRim == 3) face = (std::max)(face, nx);
+					if (g_fxRim == 4) face = (std::max)(face, -ny);
+					face = std::clamp((face - 0.1f) / 0.7f, 0.0f, 1.0f);
+					if (face <= 0.0f) continue;
+					const float fall = 1.0f - dist / R;
+					float       e = face * fall * fall * 0.85f;
+					if (dist < 1.0f) e *= 0.6f;  // the very edge pixel is half background
 					std::uint8_t* q = &out.bgr[k * 3];
-					for (int c = 0; c < 3; ++c) q[c] = static_cast<std::uint8_t>(255.0f - (255.0f - q[c]) * (255.0f - col[c] * e) / 255.0f);  // screen
+					const float   l = lum(q) / 255.0f;
+					for (int c = 0; c < 3; ++c)  // light adds to her colours (a bit more on lit skin than on dark cloth)
+						q[c] = static_cast<std::uint8_t>((std::min)(255.0f, q[c] + col[c] * e * (0.55f + 0.45f * l)));
 				}
 			SKSE::log::info("Photo: rim light {} colour {} width {}", g_fxRim, g_fxRimC, g_fxRimW);
 		}
