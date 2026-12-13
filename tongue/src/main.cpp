@@ -14,14 +14,15 @@
 
 namespace
 {
-	constexpr auto kVersion = "1.2.0";
+	constexpr auto kVersion = "1.3.0";
 	const std::filesystem::path kRoot{ "Data/SKSE/Plugins/MoreFacemorphsTongue" };
 	const std::filesystem::path kPresetDir = kRoot / "Presets";
 	const std::filesystem::path kSettingsFile = kRoot / "Settings.ini";
 	const std::filesystem::path kTongueLabDir{ "Data/SKSE/Plugins/TongueLab" };
 	constexpr std::string_view kTag = "# [MFT]";
 	constexpr std::string_view kWas = "# MFT-was: ";
-	constexpr int kPhonemeK = 9;  // Aah 0, BigAah 1, BMP 2, ChJSh 3, DST 4, Eee 5, Eh 6, FV 7, I 8, K 9, N 10, Oh 11, OohQ 12, R 13, Th 14, W 15
+	constexpr int kPhonemeK = 9;   // expression marker: K at 1-20 %
+	constexpr int kPhonemeI = 8;   // variant marker: I at 1-10 % (the face's number inside its expression)  // Aah 0, BigAah 1, BMP 2, ChJSh 3, DST 4, Eee 5, Eh 6, FV 7, I 8, K 9, N 10, Oh 11, OohQ 12, R 13, Th 14, W 15
 
 	// ---------------------------------------------------------------- small string helpers
 	std::string Lower(std::string s)
@@ -101,6 +102,7 @@ namespace
 		std::string        model;  // Halo tongue mesh to wear, e.g. "linga4" (empty = keep the tongue that is on)
 		std::vector<int>   faces;  // face markers (K values) that switch to this preset automatically
 		int                order{ 100 };
+		bool               hidden{ false };  // in Presets\Faces: made for one face, used automatically, not listed in the menu
 		std::vector<Value> values;
 	};
 
@@ -179,16 +181,20 @@ namespace
 
 	void LoadPresets()
 	{
-		std::vector<Preset>  list;
-		std::error_code      ec;
-		for (std::filesystem::directory_iterator it(kPresetDir, ec), end; !ec && it != end; it.increment(ec)) {
+		std::vector<Preset> list;
+		std::error_code     ec;
+		for (std::filesystem::recursive_directory_iterator it(kPresetDir, ec), end; !ec && it != end; it.increment(ec)) {
 			if (!it->is_regular_file(ec) || Lower(it->path().extension().string()) != ".toml") continue;
 			Preset p;
-			if (LoadPreset(it->path(), p)) list.push_back(std::move(p));
+			if (!LoadPreset(it->path(), p)) continue;
+			p.hidden = it->path().parent_path().lexically_normal() != kPresetDir.lexically_normal();
+			list.push_back(std::move(p));
 		}
 		std::sort(list.begin(), list.end(), [](const Preset& a, const Preset& b) { return a.order != b.order ? a.order < b.order : a.name < b.name; });
-		logs::info("{} tongue preset(s) in {}", list.size(), kPresetDir.string());
+		const auto hidden = std::count_if(list.begin(), list.end(), [](const Preset& p) { return p.hidden; });
+		logs::info("{} tongue preset(s) in {} ({} in the menu, {} made for single faces)", list.size(), kPresetDir.string(), list.size() - hidden, hidden);
 		for (const auto& p : list) {
+			if (p.hidden) continue;
 			std::string faces;
 			for (int f : p.faces) faces += (faces.empty() ? "" : ",") + std::to_string(f);
 			logs::info("  {} (tongue {}, {} value(s), faces {})", p.name, p.model.empty() ? std::string("kept") : p.model, p.values.size(), faces.empty() ? std::string("none") : faces);
@@ -473,14 +479,55 @@ namespace
 		logs::info("{}: model rebuild requested", a_actor->GetDisplayFullName());
 	}
 
-	void WearTongue(RE::Actor* a_actor, RE::TESObjectARMO* a_armor)
+	bool WearTongue(RE::Actor* a_actor, RE::TESObjectARMO* a_armor)
 	{
-		if (!a_actor || !a_armor || a_actor->GetWornArmor(a_armor->GetFormID())) return;
+		if (!a_actor || !a_armor || a_actor->GetWornArmor(a_armor->GetFormID())) return false;
 		const auto counts = a_actor->GetInventoryCounts([a_armor](RE::TESBoundObject& o) { return &o == a_armor; });
 		if (counts.empty() || counts.begin()->second <= 0) a_actor->AddObjectToContainer(a_armor, nullptr, 1, nullptr);
 		if (auto* em = RE::ActorEquipManager::GetSingleton()) em->EquipObject(a_actor, a_armor, nullptr, 1, nullptr, false, false, false, true);
 		logs::info("{}: wears {}", a_actor->GetDisplayFullName(), a_armor->GetName());
 		QueueNiNodeUpdate(a_actor);
+		return true;
+	}
+
+	void TakeOffTongue(RE::Actor* a_actor, const std::string& a_model)
+	{
+		auto* armor = a_model.empty() ? nullptr : FindTongueArmor(a_model);
+		if (!a_actor || !armor || !a_actor->GetWornArmor(armor->GetFormID())) return;
+		if (auto* em = RE::ActorEquipManager::GetSingleton()) em->UnequipObject(a_actor, armor, nullptr, 1, nullptr, false, false, false, true);
+		logs::info("{}: took off {} (put on by a preset)", a_actor->GetDisplayFullName(), armor->GetName());
+		QueueNiNodeUpdate(a_actor);
+	}
+
+	// the first line of a file with a preset on:  # [MFT] preset: <name>  (auto; tongue linga6; More Facemorphs - ...)
+	//   auto        = switched on by an (HDT) face, so it is removed again when the face goes
+	//   tongue X    = the tongue the plugin put on, so it is taken off again when the preset is removed
+	struct Header
+	{
+		std::string preset, tongue;
+		bool        automatic{ false };
+	};
+	Header ReadHeader(const std::vector<std::string>& a_lines)
+	{
+		Header      h;
+		const std::string head = std::string(kTag) + " preset: ";
+		for (const auto& l : a_lines) {
+			if (!StartsWith(l, head)) continue;
+			const auto rest = l.substr(head.size());
+			const auto cut = rest.find("  (");
+			h.preset = Trim(cut == std::string::npos ? rest : rest.substr(0, cut));
+			if (cut != std::string::npos) {
+				std::stringstream parts(rest.substr(cut + 3));
+				std::string       part;
+				while (std::getline(parts, part, ';')) {
+					part = Trim(part);
+					if (part == "auto") h.automatic = true;
+					else if (StartsWith(part, "tongue ")) h.tongue = Trim(part.substr(7));
+				}
+			}
+			break;
+		}
+		return h;
 	}
 
 	// a key the user sets by hand: drop what a preset wrote or put aside for it, so the key appears only once
@@ -499,8 +546,8 @@ namespace
 		a_lines = std::move(out);
 	}
 
-	// a_preset == nullptr: remove the preset (back to the character's own settings)
-	bool ApplyPreset(RE::Actor* a_actor, const Preset* a_preset, bool a_hud)
+	// a_preset == nullptr: remove the preset (back to the character's own settings, and off with the tongue the plugin put on)
+	bool ApplyPreset(RE::Actor* a_actor, const Preset* a_preset, bool a_hud, bool a_automatic = false)
 	{
 		std::string why;
 		const auto  path = FileFor(a_actor, &why);
@@ -511,22 +558,31 @@ namespace
 		}
 		std::error_code ec;
 		auto            lines = std::filesystem::exists(*path, ec) ? ReadLines(*path) : NewFile(a_actor);
+		const Header    before = ReadHeader(lines);
 		Restore(lines);
+		std::string ourTongue;  // the tongue this plugin put on and still has to take off one day
+		if (!before.tongue.empty()) {
+			if (auto* old = FindTongueArmor(before.tongue); old && a_actor->GetWornArmor(old->GetFormID())) ourTongue = before.tongue;
+		}
 		if (a_preset) {
 			if (!a_preset->model.empty()) {
 				if (auto* armor = FindTongueArmor(a_preset->model)) {
-					WearTongue(a_actor, armor);
+					if (WearTongue(a_actor, armor)) ourTongue = a_preset->model;
 					SetValue(lines, "Tongue", "Use", "0", &a_preset->name);  // "not chosen": TongueLab keeps the tongue that is worn
 				}
 			}
 			for (const auto& v : a_preset->values) SetValue(lines, v.section, v.key, v.text, &a_preset->name);
-			lines.insert(lines.begin(), std::format("{} preset: {}  (More Facemorphs - Tongue Presets: lines marked [MFT] are the preset, lines marked MFT-was come back when it is removed)", kTag, a_preset->name));
+			lines.insert(lines.begin(), std::format("{} preset: {}  ({}{}More Facemorphs - Tongue Presets: lines marked [MFT] are the preset, lines marked MFT-was come back when it is removed)",
+											kTag, a_preset->name, a_automatic ? "auto; " : "", ourTongue.empty() ? std::string{} : "tongue " + ourTongue + "; "));
 		}
 		if (!WriteLines(*path, lines)) {
 			Message(std::format("Tongue preset: could not write {}", path->string()), a_hud);
 			return false;
 		}
-		Message(a_preset ? std::format("{}: tongue preset {}", who, a_preset->name) : std::format("{}: tongue preset removed", who), a_hud);
+		if (!a_preset) TakeOffTongue(a_actor, ourTongue);
+		Message(a_preset ? std::format("{}: tongue preset {}", who, a_preset->name)
+						 : std::format("{}: tongue back to her own settings{}", who, ourTongue.empty() ? "" : " (tongue taken off)"),
+			a_hud);
 		return true;
 	}
 
@@ -578,15 +634,21 @@ namespace
 		}
 	}
 
-	// the marker of a More Facemorphs (HDT) face: K at 1-20 % while the mouth is in OStim's tongue pose (BigAah + Eee)
+	// the marker of a More Facemorphs (HDT) face, read while the mouth is in OStim's tongue pose (BigAah + Eee):
+	//   K at 1-20 %  = which expression (1 Ahegao ... 14 Mind Break),   I at 1-10 % = which of its 10 faces (0 = not marked)
+	// returned as one code: expression * 100 + face, e.g. 103 = Ahegao (HDT) 3; 0 = no marker
+	int Percent(float a_value, int a_max)
+	{
+		const float m = a_value * 100.0f;
+		const int   r = static_cast<int>(std::lround(m));
+		return (r >= 1 && r <= a_max && std::fabs(m - static_cast<float>(r)) <= 0.25f) ? r : 0;
+	}
 	int ReadMarkerFrom(const RE::BSFaceGenKeyframeMultiple& k)
 	{
 		if (!k.values || k.count < 16) return 0;
-		const float big = k.values[1], eee = k.values[5], m = k.values[kPhonemeK] * 100.0f;
-		if (big < 0.45f || eee < 0.35f) return 0;
-		const int r = static_cast<int>(std::lround(m));
-		if (r < 1 || r > 20 || std::fabs(m - static_cast<float>(r)) > 0.25f) return 0;
-		return r;
+		if (k.values[1] < 0.45f || k.values[5] < 0.35f) return 0;
+		const int expr = Percent(k.values[kPhonemeK], 20);
+		return expr ? expr * 100 + Percent(k.values[kPhonemeI], 10) : 0;
 	}
 	int ReadMarker(RE::Actor* a_actor)
 	{
@@ -597,10 +659,31 @@ namespace
 		return shown ? shown : ReadMarkerFrom(fg->phenomeKeyFrame);
 	}
 
+	const char* kFaceNames[] = { "", "Ahegao", "Tongue Out", "Lip Lick", "Teasing", "Panting", "Bloodthirst Lick", "Raspberry", "Mocking",
+		"Drooling", "Catching Drops", "Kitty Lick", "Succubus Tease", "Demon Tongue", "Mind Break" };
+	std::string FaceName(int a_code)  // 103 -> "Ahegao (HDT) 3", 1 -> "Ahegao (HDT)"
+	{
+		const int expr = a_code >= 100 ? a_code / 100 : a_code, face = a_code >= 100 ? a_code % 100 : 0;
+		const std::string base = (expr >= 1 && expr <= 14) ? std::string(kFaceNames[expr]) + " (HDT)" : std::format("marker {}", expr);
+		return face ? std::format("{} {}", base, face) : base;
+	}
+
+	// the preset made for exactly this face, else the one for its expression
+	const Preset* PresetFor(const std::vector<Preset>& a_list, int a_code)
+	{
+		for (const auto& p : a_list)
+			if (std::find(p.faces.begin(), p.faces.end(), a_code) != p.faces.end()) return &p;
+		const int expr = a_code / 100;
+		for (const auto& p : a_list)
+			if (std::find(p.faces.begin(), p.faces.end(), expr) != p.faces.end()) return &p;
+		return nullptr;
+	}
+
 	// ---------------------------------------------------------------- automatic switching
 	struct AutoState
 	{
-		int candidate{ 0 }, count{ 0 }, applied{ 0 }, empty{ 0 };
+		int  candidate{ 0 }, count{ 0 }, applied{ 0 }, empty{ 0 };
+		bool checked{ false };  // this run of faces without a marker was already checked for an automatic preset to remove
 	};
 	std::unordered_map<RE::FormID, AutoState> g_auto;  // game thread only
 
@@ -625,20 +708,26 @@ namespace
 			if (r == 0) {
 				st.candidate = st.count = 0;
 				if (++st.empty >= 3) st.applied = 0;  // face changed to one without a marker: the next marked face applies again
+				if (st.empty >= 6 && !st.checked) {   // 1.5 s without an (HDT) face (SAM reset, another face, an OStim scene)
+					st.checked = true;
+					std::error_code ec;
+					if (const auto path = FileFor(a, nullptr); path && std::filesystem::exists(*path, ec)) {
+						if (ReadHeader(ReadLines(*path)).automatic) ApplyPreset(a, nullptr, true);  // only what an (HDT) face switched on
+					}
+				}
 				return;
 			}
 			st.empty = 0;
+			st.checked = false;
 			st.count = (r == st.candidate) ? st.count + 1 : 1;
 			st.candidate = r;
 			if (st.count < 3 || st.applied == r) return;  // must hold for 3 checks (0.75 s), so lip sync or a passing value never triggers it
 			st.applied = r;
-			for (const auto& p : presets) {
-				if (std::find(p.faces.begin(), p.faces.end(), r) != p.faces.end()) {
-					ApplyPreset(a, &p, true);
-					return;
-				}
+			if (const auto* p = PresetFor(presets, r)) {
+				ApplyPreset(a, p, true, true);
+				return;
 			}
-			logs::info("{}: face marker {} has no preset (no preset file lists it under Faces)", a->GetDisplayFullName(), r);
+			logs::info("{}: {} has no preset (no preset file lists {} or {} under Faces)", a->GetDisplayFullName(), FaceName(r), r, r / 100);
 		});
 		if (g_auto.size() > 512) g_auto.clear();
 	}
@@ -697,6 +786,7 @@ namespace
 			std::error_code ec;
 			if (std::filesystem::exists(*path, ec)) current = CurrentPreset(ReadLines(*path));
 		}
+		std::erase_if(presets, [](const Preset& p) { return p.hidden; });
 		int idx = -1;
 		for (int i = 0; i < static_cast<int>(presets.size()); ++i)
 			if (presets[i].name == current) idx = i;
@@ -783,13 +873,16 @@ namespace
 			G::TextUnformatted(std::format("{}   (TongueLab file: {})", t.name, t.file).c_str());
 			G::TextUnformatted(std::format("Tongue preset now: {}", t.preset.empty() ? std::string("none (the character's own settings)") : t.preset).c_str());
 			G::TextUnformatted(std::format("Tongue worn now: {}", t.worn.empty() ? std::string("none") : t.worn).c_str());
-			if (t.marker) G::TextUnformatted(std::format("Face on now: More Facemorphs (HDT) face, marker {}", t.marker).c_str());
+			if (t.marker) G::TextUnformatted(std::format("Face on now: {}", FaceName(t.marker)).c_str());
 		}
 
 		G::SeparatorText("Tongue preset");
 		if (presets.empty()) G::TextWrapped("%s", "No preset files found in Data\\SKSE\\Plugins\\MoreFacemorphsTongue\\Presets.");
+		std::size_t shown = 0;
 		for (std::size_t i = 0; i < presets.size(); ++i) {
 			const auto& p = presets[i];
+			if (p.hidden) continue;
+			if (shown++ % 3 != 0) G::SameLine();
 			if (G::Button(std::format("{}##p{}", p.name, i).c_str())) {
 				SKSE::GetTaskInterface()->AddTask([i] {
 					int                 mode;
@@ -807,7 +900,6 @@ namespace
 					}
 				});
 			}
-			if (i + 1 < presets.size() && (i % 3) != 2) G::SameLine();
 		}
 		if (G::Button("No preset (the character's own settings)##none")) {
 			SKSE::GetTaskInterface()->AddTask([] {
@@ -846,14 +938,19 @@ namespace
 
 		G::SeparatorText("Automatic");
 		G::Checkbox("Switch the preset when a More Facemorphs (HDT) face is loaded", &set.autoFaces);
-		for (const auto& p : presets) {
-			if (p.faces.empty()) continue;
-			std::string list;
-			for (int f : p.faces) {
-				static const char* kFaces[] = { "", "Ahegao", "Tongue Out", "Lip Lick", "Teasing", "Panting", "Bloodthirst Lick" };
-				list += (list.empty() ? "" : ", ") + (f >= 1 && f <= 6 ? std::string(kFaces[f]) + " (HDT)" : std::format("marker {}", f));
+		{
+			std::size_t perFace = 0;
+			for (const auto& p : presets) {
+				if (p.hidden) {
+					++perFace;
+					continue;
+				}
+				if (p.faces.empty()) continue;
+				std::string list;
+				for (int f : p.faces) list += (list.empty() ? "" : ", ") + FaceName(f);
+				G::TextUnformatted(std::format("   {}  ->  {}", list, p.name).c_str());
 			}
-			G::TextUnformatted(std::format("   {}  ->  {}", list, p.name).c_str());
+			if (perFace) G::TextWrapped("%s", std::format("   plus {} presets made for single (HDT) faces (Presets\\Faces): a face with its own preset uses that one.", perFace).c_str());
 		}
 
 		G::SeparatorText("Hotkey");
