@@ -14,7 +14,7 @@
 
 namespace
 {
-	constexpr auto kVersion = "1.1.0";
+	constexpr auto kVersion = "1.2.0";
 	const std::filesystem::path kRoot{ "Data/SKSE/Plugins/MoreFacemorphsTongue" };
 	const std::filesystem::path kPresetDir = kRoot / "Presets";
 	const std::filesystem::path kSettingsFile = kRoot / "Settings.ini";
@@ -459,6 +459,20 @@ namespace
 		return found;
 	}
 
+	// Papyrus Actor.QueueNiNodeUpdate: the engine builds the model of a just-equipped item at once. Without it, an item equipped while
+	// a menu (SAM, the Shift+F1 page) holds the game can stay invisible until the game runs again. TongueLab does the same for its tongues.
+	void QueueNiNodeUpdate(RE::Actor* a_actor)
+	{
+		auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+		auto* policy = vm ? vm->GetObjectHandlePolicy() : nullptr;
+		if (!a_actor || !policy) return;
+		const auto handle = policy->GetHandleForObject(static_cast<RE::VMTypeID>(a_actor->GetFormType()), a_actor);
+		if (handle == policy->EmptyHandle()) return;
+		RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> none;
+		vm->DispatchMethodCall(handle, "Actor", "QueueNiNodeUpdate", RE::MakeFunctionArguments(), none);
+		logs::info("{}: model rebuild requested", a_actor->GetDisplayFullName());
+	}
+
 	void WearTongue(RE::Actor* a_actor, RE::TESObjectARMO* a_armor)
 	{
 		if (!a_actor || !a_armor || a_actor->GetWornArmor(a_armor->GetFormID())) return;
@@ -466,6 +480,7 @@ namespace
 		if (counts.empty() || counts.begin()->second <= 0) a_actor->AddObjectToContainer(a_armor, nullptr, 1, nullptr);
 		if (auto* em = RE::ActorEquipManager::GetSingleton()) em->EquipObject(a_actor, a_armor, nullptr, 1, nullptr, false, false, false, true);
 		logs::info("{}: wears {}", a_actor->GetDisplayFullName(), a_armor->GetName());
+		QueueNiNodeUpdate(a_actor);
 	}
 
 	// a key the user sets by hand: drop what a preset wrote or put aside for it, so the key appears only once
@@ -855,6 +870,20 @@ namespace
 		G::Checkbox("Show a short message when a preset is applied", &set.messages);
 
 		G::Separator();
+		if (G::Button("Tongue not showing? Rebuild her model")) {
+			SKSE::GetTaskInterface()->AddTask([] {
+				int mode;
+				{
+					std::lock_guard lk(g_mx);
+					mode = g_set.target;
+				}
+				if (auto* a = ResolveTarget(mode)) {
+					QueueNiNodeUpdate(a);
+					Message(std::format("{}: model rebuilt", a->GetDisplayFullName()), false);
+				}
+			});
+		}
+		G::SameLine();
 		if (G::Button("Reload preset files")) SKSE::GetTaskInterface()->AddTask([] { LoadPresets(); });
 		if (!status.empty()) G::TextWrapped("%s", status.c_str());
 		G::TextWrapped("%s", "TongueLab picks a change up within about 2.5 seconds. If you press Save in TongueLab afterwards, "
