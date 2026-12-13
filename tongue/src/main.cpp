@@ -14,7 +14,7 @@
 
 namespace
 {
-	constexpr auto kVersion = "1.0.0";
+	constexpr auto kVersion = "1.1.0";
 	const std::filesystem::path kRoot{ "Data/SKSE/Plugins/MoreFacemorphsTongue" };
 	const std::filesystem::path kPresetDir = kRoot / "Presets";
 	const std::filesystem::path kSettingsFile = kRoot / "Settings.ini";
@@ -98,6 +98,7 @@ namespace
 	struct Preset
 	{
 		std::string        name;
+		std::string        model;  // Halo tongue mesh to wear, e.g. "linga4" (empty = keep the tongue that is on)
 		std::vector<int>   faces;  // face markers (K values) that switch to this preset automatically
 		int                order{ 100 };
 		std::vector<Value> values;
@@ -123,6 +124,7 @@ namespace
 			std::string val = Trim(std::string_view(line).substr(eq + 1));
 			if (Lower(section) == "preset") {
 				if (Lower(key) == "name") a_out.name = Unquote(val);
+				else if (Lower(key) == "model") a_out.model = Unquote(val);
 				else if (Lower(key) == "order") a_out.order = std::atoi(val.c_str());
 				else if (Lower(key) == "faces") {
 					std::string num;
@@ -168,7 +170,7 @@ namespace
 	bool                     g_tongueLab{ false };
 	struct TargetInfo
 	{
-		std::string name, file, preset, error;
+		std::string name, file, preset, error, worn;
 		int         use{ -1 };
 		int         marker{ 0 };
 	};
@@ -186,7 +188,11 @@ namespace
 		}
 		std::sort(list.begin(), list.end(), [](const Preset& a, const Preset& b) { return a.order != b.order ? a.order < b.order : a.name < b.name; });
 		logs::info("{} tongue preset(s) in {}", list.size(), kPresetDir.string());
-		for (const auto& p : list) logs::info("  {} ({} value(s), faces {})", p.name, p.values.size(), p.faces.size());
+		for (const auto& p : list) {
+			std::string faces;
+			for (int f : p.faces) faces += (faces.empty() ? "" : ",") + std::to_string(f);
+			logs::info("  {} (tongue {}, {} value(s), faces {})", p.name, p.model.empty() ? std::string("kept") : p.model, p.values.size(), faces.empty() ? std::string("none") : faces);
+		}
 		std::lock_guard lk(g_mx);
 		g_presets = std::move(list);
 	}
@@ -420,6 +426,64 @@ namespace
 		if (a_hud && show) RE::SendHUDMessage::ShowHUDMessage(a_text.c_str());
 	}
 
+	// ---------------------------------------------------------------- the tongue a preset wears
+	// found by its mesh file (e.g. "linga4" = morten\lingas\linga4.nif), so load order and item names do not matter
+	RE::TESObjectARMO* FindTongueArmor(const std::string& a_model)
+	{
+		static std::unordered_map<std::string, RE::TESObjectARMO*> cache;
+		std::string want = Lower(a_model);
+		std::replace(want.begin(), want.end(), '/', '\\');
+		if (!want.ends_with(".nif")) want += ".nif";
+		if (auto it = cache.find(want); it != cache.end()) return it->second;
+		RE::TESObjectARMO* found = nullptr;
+		if (auto* dh = RE::TESDataHandler::GetSingleton()) {
+			for (auto* armo : dh->GetFormArray<RE::TESObjectARMO>()) {
+				if (!armo || found) continue;
+				for (auto* arma : armo->armorAddons) {
+					if (!arma || found) continue;
+					for (auto& m : arma->bipedModels) {
+						const char* p = m.GetModel();
+						if (!p || !*p) continue;
+						std::string path = Lower(p);
+						std::replace(path.begin(), path.end(), '/', '\\');
+						if (path == want || path.ends_with("\\" + want)) {
+							found = armo;
+							break;
+						}
+					}
+				}
+			}
+		}
+		logs::info("tongue mesh {}: {}", want, found ? std::format("{} [{:08X}]", found->GetName(), found->GetFormID()) : std::string("NOT found (is HALOS Human HDT Tongues installed?)"));
+		cache[want] = found;
+		return found;
+	}
+
+	void WearTongue(RE::Actor* a_actor, RE::TESObjectARMO* a_armor)
+	{
+		if (!a_actor || !a_armor || a_actor->GetWornArmor(a_armor->GetFormID())) return;
+		const auto counts = a_actor->GetInventoryCounts([a_armor](RE::TESBoundObject& o) { return &o == a_armor; });
+		if (counts.empty() || counts.begin()->second <= 0) a_actor->AddObjectToContainer(a_armor, nullptr, 1, nullptr);
+		if (auto* em = RE::ActorEquipManager::GetSingleton()) em->EquipObject(a_actor, a_armor, nullptr, 1, nullptr, false, false, false, true);
+		logs::info("{}: wears {}", a_actor->GetDisplayFullName(), a_armor->GetName());
+	}
+
+	// a key the user sets by hand: drop what a preset wrote or put aside for it, so the key appears only once
+	void DropManaged(std::vector<std::string>& a_lines, const std::string& a_section, const std::string& a_key)
+	{
+		std::string section;
+		std::vector<std::string> out;
+		for (const auto& l : a_lines) {
+			if (auto sct = SectionOf(l); !sct.empty()) section = Lower(sct);
+			if (section == Lower(a_section)) {
+				const std::string plain = StartsWith(l, kWas) ? l.substr(kWas.size()) : l;
+				if ((Contains(l, kTag) || StartsWith(l, kWas)) && Lower(KeyOf(plain)) == Lower(a_key)) continue;
+			}
+			out.push_back(l);
+		}
+		a_lines = std::move(out);
+	}
+
 	// a_preset == nullptr: remove the preset (back to the character's own settings)
 	bool ApplyPreset(RE::Actor* a_actor, const Preset* a_preset, bool a_hud)
 	{
@@ -434,6 +498,12 @@ namespace
 		auto            lines = std::filesystem::exists(*path, ec) ? ReadLines(*path) : NewFile(a_actor);
 		Restore(lines);
 		if (a_preset) {
+			if (!a_preset->model.empty()) {
+				if (auto* armor = FindTongueArmor(a_preset->model)) {
+					WearTongue(a_actor, armor);
+					SetValue(lines, "Tongue", "Use", "0", &a_preset->name);  // "not chosen": TongueLab keeps the tongue that is worn
+				}
+			}
 			for (const auto& v : a_preset->values) SetValue(lines, v.section, v.key, v.text, &a_preset->name);
 			lines.insert(lines.begin(), std::format("{} preset: {}  (More Facemorphs - Tongue Presets: lines marked [MFT] are the preset, lines marked MFT-was come back when it is removed)", kTag, a_preset->name));
 		}
@@ -455,6 +525,7 @@ namespace
 		}
 		std::error_code ec;
 		auto            lines = std::filesystem::exists(*path, ec) ? ReadLines(*path) : NewFile(a_actor);
+		DropManaged(lines, "Tongue", "Use");
 		SetValue(lines, "Tongue", "Use", std::to_string(a_use), nullptr);
 		const bool ok = WriteLines(*path, lines);
 		Message(ok ? std::format("{}: tongue {}", a_actor->GetDisplayFullName(), a_use == 0 ? std::string("not chosen") : std::to_string(a_use))
@@ -571,6 +642,7 @@ namespace
 			info.error = mode == 1 ? "No character selected: open the console (~) and click one." : mode == 2 ? "No character under the crosshair." : "No player.";
 		} else {
 			info.name = a->GetDisplayFullName() ? a->GetDisplayFullName() : "?";
+			if (auto* w = a->GetWornArmor(RE::BGSBipedObjectForm::BipedObjectSlot::kModFaceJewelry)) info.worn = w->GetName() ? w->GetName() : "";
 			info.marker = ReadMarker(a);
 			std::string why;
 			if (const auto path = FileFor(a, &why)) {
@@ -695,6 +767,7 @@ namespace
 		} else {
 			G::TextUnformatted(std::format("{}   (TongueLab file: {})", t.name, t.file).c_str());
 			G::TextUnformatted(std::format("Tongue preset now: {}", t.preset.empty() ? std::string("none (the character's own settings)") : t.preset).c_str());
+			G::TextUnformatted(std::format("Tongue worn now: {}", t.worn.empty() ? std::string("none") : t.worn).c_str());
 			if (t.marker) G::TextUnformatted(std::format("Face on now: More Facemorphs (HDT) face, marker {}", t.marker).c_str());
 		}
 
