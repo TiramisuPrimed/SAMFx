@@ -16,7 +16,7 @@
 
 namespace
 {
-	constexpr auto kVersion = "1.4.0";
+	constexpr auto kVersion = "1.5.0";
 	const std::filesystem::path kRoot{ "Data/SKSE/Plugins/MoreFacemorphsTongue" };
 	const std::filesystem::path kPresetDir = kRoot / "Presets";
 	const std::filesystem::path kSettingsFile = kRoot / "Settings.ini";
@@ -484,33 +484,49 @@ namespace
 		logs::info("{}: model rebuild requested", a_actor->GetDisplayFullName());
 	}
 
-	bool WearTongue(RE::Actor* a_actor, RE::TESObjectARMO* a_armor)
+	// a_added: set to true when the tongue was not in her inventory and the plugin added it (so it is removed again later)
+	bool WearTongue(RE::Actor* a_actor, RE::TESObjectARMO* a_armor, bool* a_added = nullptr)
 	{
+		if (a_added) *a_added = false;
 		if (!a_actor || !a_armor || a_actor->GetWornArmor(a_armor->GetFormID())) return false;
 		const auto counts = a_actor->GetInventoryCounts([a_armor](RE::TESBoundObject& o) { return &o == a_armor; });
-		if (counts.empty() || counts.begin()->second <= 0) a_actor->AddObjectToContainer(a_armor, nullptr, 1, nullptr);
+		if (counts.empty() || counts.begin()->second <= 0) {
+			a_actor->AddObjectToContainer(a_armor, nullptr, 1, nullptr);
+			if (a_added) *a_added = true;
+		}
 		if (auto* em = RE::ActorEquipManager::GetSingleton()) em->EquipObject(a_actor, a_armor, nullptr, 1, nullptr, false, false, false, true);
 		logs::info("{}: wears {}", a_actor->GetDisplayFullName(), a_armor->GetName());
 		QueueNiNodeUpdate(a_actor);
 		return true;
 	}
 
-	void TakeOffTongue(RE::Actor* a_actor, const std::string& a_model)
+	// a_remove: the plugin added it to her inventory, so it goes again. a_rebuild: false when another tongue is put on right after.
+	void TakeOffTongue(RE::Actor* a_actor, const std::string& a_model, bool a_remove, bool a_rebuild = true)
 	{
 		auto* armor = a_model.empty() ? nullptr : FindTongueArmor(a_model);
-		if (!a_actor || !armor || !a_actor->GetWornArmor(armor->GetFormID())) return;
-		if (auto* em = RE::ActorEquipManager::GetSingleton()) em->UnequipObject(a_actor, armor, nullptr, 1, nullptr, false, false, false, true);
+		if (!a_actor || !armor) return;
+		const bool worn = a_actor->GetWornArmor(armor->GetFormID()) != nullptr;
+		if (worn) {
+			if (auto* em = RE::ActorEquipManager::GetSingleton()) em->UnequipObject(a_actor, armor, nullptr, 1, nullptr, false, false, false, true);
+		}
+		if (a_remove) {
+			const auto counts = a_actor->GetInventoryCounts([armor](RE::TESBoundObject& o) { return &o == armor; });
+			if (!counts.empty() && counts.begin()->second > 0) a_actor->RemoveItem(armor, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+		}
+		if (!worn && !a_remove) return;
 		logs::info("{}: took off {} (put on by a preset)", a_actor->GetDisplayFullName(), armor->GetName());
-		QueueNiNodeUpdate(a_actor);
+		if (a_rebuild) QueueNiNodeUpdate(a_actor);
 	}
 
-	// the first line of a file with a preset on:  # [MFT] preset: <name>  (auto; tongue linga6; More Facemorphs - ...)
-	//   auto        = switched on by an (HDT) face, so it is removed again when the face goes
-	//   tongue X    = the tongue the plugin put on, so it is taken off again when the preset is removed
+	// the first line of a file with a preset on:  # [MFT] preset: <name>  (auto; tongue linga10 added; More Facemorphs - ...)
+	//   auto            = switched on by an (HDT) face, so it is removed again when the face goes
+	//   tongue X        = the tongue the plugin put on, so it is taken off again when the preset is removed or another tongue is needed
+	//   tongue X added  = and the plugin also added it to her inventory, so it is removed from there too
 	struct Header
 	{
 		std::string preset, tongue;
 		bool        automatic{ false };
+		bool        added{ false };
 	};
 	Header ReadHeader(const std::vector<std::string>& a_lines)
 	{
@@ -527,7 +543,14 @@ namespace
 				while (std::getline(parts, part, ';')) {
 					part = Trim(part);
 					if (part == "auto") h.automatic = true;
-					else if (StartsWith(part, "tongue ")) h.tongue = Trim(part.substr(7));
+					else if (StartsWith(part, "tongue ")) {
+						std::string t = Trim(part.substr(7));
+						if (t.ends_with(" added")) {
+							h.added = true;
+							t = Trim(t.substr(0, t.size() - 6));
+						}
+						h.tongue = t;
+					}
 				}
 			}
 			break;
@@ -566,25 +589,39 @@ namespace
 		const Header    before = ReadHeader(lines);
 		Restore(lines);
 		std::string ourTongue;  // the tongue this plugin put on and still has to take off one day
+		bool        ourAdded = false;
 		if (!before.tongue.empty()) {
-			if (auto* old = FindTongueArmor(before.tongue); old && a_actor->GetWornArmor(old->GetFormID())) ourTongue = before.tongue;
+			if (auto* old = FindTongueArmor(before.tongue); old && a_actor->GetWornArmor(old->GetFormID())) {
+				ourTongue = before.tongue;
+				ourAdded = before.added;
+			}
 		}
 		if (a_preset) {
 			if (!a_preset->model.empty()) {
 				if (auto* armor = FindTongueArmor(a_preset->model)) {
-					if (WearTongue(a_actor, armor)) ourTongue = a_preset->model;
+					if (!ourTongue.empty() && Lower(ourTongue) != Lower(a_preset->model)) {  // this preset wears another tongue: ours comes off first
+						TakeOffTongue(a_actor, ourTongue, ourAdded, false);
+						ourTongue.clear();
+						ourAdded = false;
+					}
+					bool added = false;
+					if (WearTongue(a_actor, armor, &added)) {
+						ourTongue = a_preset->model;
+						ourAdded = added;
+					}
 					SetValue(lines, "Tongue", "Use", "0", &a_preset->name);  // "not chosen": TongueLab keeps the tongue that is worn
 				}
 			}
 			for (const auto& v : a_preset->values) SetValue(lines, v.section, v.key, v.text, &a_preset->name);
 			lines.insert(lines.begin(), std::format("{} preset: {}  ({}{}More Facemorphs - Tongue Presets: lines marked [MFT] are the preset, lines marked MFT-was come back when it is removed)",
-											kTag, a_preset->name, a_automatic ? "auto; " : "", ourTongue.empty() ? std::string{} : "tongue " + ourTongue + "; "));
+											kTag, a_preset->name, a_automatic ? "auto; " : "",
+											ourTongue.empty() ? std::string{} : "tongue " + ourTongue + (ourAdded ? " added" : "") + "; "));
 		}
 		if (!WriteLines(*path, lines)) {
 			Message(std::format("Tongue preset: could not write {}", path->string()), a_hud);
 			return false;
 		}
-		if (!a_preset) TakeOffTongue(a_actor, ourTongue);
+		if (!a_preset) TakeOffTongue(a_actor, ourTongue, ourAdded);
 		Message(a_preset ? std::format("{}: tongue preset {}", who, a_preset->name)
 						 : std::format("{}: tongue back to her own settings{}", who, ourTongue.empty() ? "" : " (tongue taken off)"),
 			a_hud);
