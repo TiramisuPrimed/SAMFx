@@ -25,3 +25,18 @@ target("SAMFx")
     add_headerfiles("src/**.h")
     add_includedirs("src")
     set_pcxxheader("src/pch.h")
+
+-- More Facemorphs - Tongue Presets: a separate, optional plugin.
+-- Built here so it uses the same setup, but released with More Facemorphs, not with the add-on.
+target("MoreFacemorphsTongue")
+    set_version("1.0.0")
+    add_rules("commonlibsse-ng.plugin", {
+        name = "MoreFacemorphsTongue",
+        author = "TiramisuPrimed",
+        description = "Tongue presets for More Facemorphs and TongueLab"
+    })
+
+    add_files("tongue/src/**.cpp")
+    add_headerfiles("tongue/src/**.h")
+    add_includedirs("tongue/src")
+    set_pcxxheader("tongue/src/pch.h")
