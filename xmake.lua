@@ -12,6 +12,9 @@ set_warnings("allextra")
 add_rules("mode.debug", "mode.releasedbg")
 add_rules("plugin.vsxmake.autoupdate")
 
+-- Microsoft Detours (MIT): used by MoreFacemorphsTongue's "Hold face" to hook the game's face update after Mfg Fix
+add_requires("microsoft-detours")
+
 -- define targets
 target("SAMFx")
     add_rules("commonlibsse-ng.plugin", {
@@ -29,7 +32,7 @@ target("SAMFx")
 -- More Facemorphs - Tongue Presets: a separate, optional plugin.
 -- Built here so it uses the same setup, but released with More Facemorphs, not with the add-on.
 target("MoreFacemorphsTongue")
-    set_version("1.0.0")
+    set_version("1.4.0")
     add_rules("commonlibsse-ng.plugin", {
         name = "MoreFacemorphsTongue",
         author = "TiramisuPrimed",
@@ -40,3 +43,4 @@ target("MoreFacemorphsTongue")
     add_headerfiles("tongue/src/**.h")
     add_includedirs("tongue/src")
     set_pcxxheader("tongue/src/pch.h")
+    add_packages("microsoft-detours")

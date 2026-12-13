@@ -4,6 +4,7 @@
 //  * A hotkey that cycles the presets for that character.
 //  * Automatic: the (HDT) faces carry a tiny invisible marker (the "K" mouth shape at 1-6 %); when a face with a marker is on a
 //    character, the matching preset is applied.
+//  * Hold face (hold.cpp): a face set in SAM stays exactly as it is (no blinking, no other mod changing it) until reset in SAM.
 // TongueLab is not changed: presets are written into TongueLab's own per-character file (Data\SKSE\Plugins\TongueLab\<plugin>_<id>.toml),
 // which TongueLab re-reads by itself within about 2.5 seconds. Lines this plugin writes end in "# [MFT]"; a line it replaced is kept
 // as "# MFT-was: ..." and put back when the preset is removed.
@@ -11,10 +12,11 @@
 #include "pch.h"
 
 #include "SKSEMenuFramework.h"
+#include "hold.h"
 
 namespace
 {
-	constexpr auto kVersion = "1.3.0";
+	constexpr auto kVersion = "1.4.0";
 	const std::filesystem::path kRoot{ "Data/SKSE/Plugins/MoreFacemorphsTongue" };
 	const std::filesystem::path kPresetDir = kRoot / "Presets";
 	const std::filesystem::path kSettingsFile = kRoot / "Settings.ini";
@@ -162,6 +164,7 @@ namespace
 		int  target{ 0 };  // 0 you, 1 the character selected in the console, 2 the character under the crosshair
 		int  hotkey{ 0 };  // DirectInput scan code, 0 = off
 		bool messages{ true };
+		bool holdFaces{ true };  // keep a face set in SAM as it is until it is reset in SAM
 	};
 
 	// ---------------------------------------------------------------- shared state (game thread <-> menu thread)
@@ -218,6 +221,7 @@ namespace
 			else if (k == "target") s.target = std::clamp(v, 0, 2);
 			else if (k == "hotkey") s.hotkey = std::clamp(v, 0, 255);
 			else if (k == "messages") s.messages = v != 0;
+			else if (k == "hold") s.holdFaces = v != 0;
 		}
 		std::lock_guard lk(g_mx);
 		g_set = s;
@@ -232,7 +236,8 @@ namespace
 			<< "Auto = " << (s.autoFaces ? 1 : 0) << "      ; 1 = (HDT) faces switch the tongue preset by themselves\n"
 			<< "Target = " << s.target << "    ; 0 you, 1 the character selected in the console, 2 the one under the crosshair\n"
 			<< "Hotkey = " << s.hotkey << "    ; DirectInput scan code that cycles the presets, 0 = off\n"
-			<< "Messages = " << (s.messages ? 1 : 0) << "  ; 1 = show a short message when a preset is applied\n";
+			<< "Messages = " << (s.messages ? 1 : 0) << "  ; 1 = show a short message when a preset is applied\n"
+			<< "Hold = " << (s.holdFaces ? 1 : 0) << "      ; 1 = a face set in SAM stays exactly as it is until you reset it in SAM\n";
 	}
 
 	// ---------------------------------------------------------------- TongueLab's exports (tongue list)
@@ -800,6 +805,7 @@ namespace
 		static int n = 0;
 		++n;
 		AutoTick();
+		Hold::Tick();
 		if (n % 4 == 0) RefreshTarget();     // once a second
 		if (n % 20 == 1) RefreshTongues();   // every 5 seconds
 	}
@@ -953,6 +959,22 @@ namespace
 			if (perFace) G::TextWrapped("%s", std::format("   plus {} presets made for single (HDT) faces (Presets\\Faces): a face with its own preset uses that one.", perFace).c_str());
 		}
 
+		G::SeparatorText("Hold the face");
+		{
+			const auto hs = Hold::GetStatus();
+			G::Checkbox("Keep a face set in SAM exactly as it is until you reset it in SAM##hold", &set.holdFaces);
+			G::TextWrapped("%s", "No blinking, no wandering eyes, no lip sync, and no other mod or the game changing it. "
+								 "It also lets go when an OStim scene starts.");
+			if (!hs.problem.empty()) G::TextColored(G::ImVec4{ 1.0f, 0.55f, 0.35f, 1.0f }, "%s", hs.problem.c_str());
+			if (hs.available) {
+				std::string names;
+				for (const auto& n : hs.held) names += (names.empty() ? "" : ", ") + n;
+				G::TextUnformatted(std::format("Held now: {}", names.empty() ? std::string("nothing") : names).c_str());
+				if (!hs.held.empty() && G::Button("Let go of the held faces##letgo"))
+					SKSE::GetTaskInterface()->AddTask([] { Hold::LetGoAll("let go on the Tongue Presets page"); });
+			}
+		}
+
 		G::SeparatorText("Hotkey");
 		{
 			std::vector<const char*> keys;
@@ -986,12 +1008,14 @@ namespace
 		G::TextWrapped("%s", "TongueLab picks a change up within about 2.5 seconds. If you press Save in TongueLab afterwards, "
 							 "the preset's values become that character's own settings.");
 
-		if (set.target != before.target || set.autoFaces != before.autoFaces || set.hotkey != before.hotkey || set.messages != before.messages) {
+		if (set.target != before.target || set.autoFaces != before.autoFaces || set.hotkey != before.hotkey || set.messages != before.messages ||
+			set.holdFaces != before.holdFaces) {
 			{
 				std::lock_guard lk(g_mx);
 				g_set = set;
 			}
 			SaveSettings(set);
+			Hold::SetEnabled(set.holdFaces);
 			SKSE::GetTaskInterface()->AddTask([] { RefreshTarget(); });
 		}
 	}
@@ -1025,12 +1049,22 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	SetupLog();
 	logs::info("More Facemorphs - Tongue Presets {} loaded", kVersion);
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
-		if (!a_msg || a_msg->type != SKSE::MessagingInterface::kDataLoaded) return;
+		if (!a_msg) return;
+		if (a_msg->type == SKSE::MessagingInterface::kPostLoadGame || a_msg->type == SKSE::MessagingInterface::kNewGame) {
+			Hold::Forget();
+			return;
+		}
+		if (a_msg->type != SKSE::MessagingInterface::kDataLoaded) return;
 		LoadSettings();
 		LoadPresets();
 		FindTongueLab();
 		RefreshTongues();
 		if (auto* input = RE::BSInputDeviceManager::GetSingleton()) input->AddEventSink(InputSink::Get());
+		Hold::Install();
+		{
+			std::lock_guard lk(g_mx);
+			Hold::SetEnabled(g_set.holdFaces);
+		}
 		if (SKSEMenuFramework::IsInstalled()) {
 			SKSEMenuFramework::SetSection("More Facemorphs");
 			SKSEMenuFramework::AddSectionItem("Tongue Presets", RenderPage);
