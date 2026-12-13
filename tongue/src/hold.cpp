@@ -12,6 +12,8 @@
 //    you have just clicked, dragged or pressed a key (within 0.75 s). Changes without your input (other mods, the game)
 //    are not taken. A face that becomes empty that way (reset in SAM) is let go.
 //  * It also lets go when an OStim scene starts, when the setting is switched off, on the page's button, and on loading.
+//  * A model rebuild (putting a tongue on) gives the character new face data with nothing set. The values set before the
+//    rebuild are written into the new face data in the next frame (KeepFace), held or not, so the SAM face is not lost.
 // Address: AE only (Address Library ID 26598, the same function Mfg Fix replaces). On SE 1.5.97 the feature is off.
 #include "pch.h"
 
@@ -33,6 +35,14 @@ namespace Hold
 		struct Face
 		{
 			std::array<float, kMax> e{}, m{}, p{};  // expressions, modifiers, phonemes (0..1)
+			bool                    exprOverride{ false };
+		};
+		struct Keep  // the face set before a model rebuild, written into the new face data afterwards
+		{
+			RE::FormID                  id{ 0 };
+			RE::BSFaceGenAnimationData* fg{ nullptr };
+			Face                        face;
+			long long                   until{ 0 };
 		};
 		struct Held
 		{
@@ -50,6 +60,7 @@ namespace Hold
 
 		std::mutex        g_mx;  // g_held, g_problem, g_samMenu
 		std::vector<Held> g_held;
+		std::vector<Keep> g_keep;
 		std::string       g_problem;
 		std::string       g_samMenu;
 
@@ -61,6 +72,8 @@ namespace Hold
 		std::atomic<std::uint32_t> g_epoch{ 1 };       // +1 each time SAM opens: what changed while it was closed is not "yours"
 		std::atomic<std::uint64_t> g_calls{ 0 };       // face updates seen by the hook (self-check)
 		std::atomic<bool>          g_watchQueued{ false };
+		std::atomic<int>           g_keepCount{ 0 };    // g_keep.size()
+		std::atomic<bool>          g_hookWarned{ false };
 
 		std::unordered_map<RE::FormID, Seen> g_seen;  // game thread only
 
@@ -87,7 +100,22 @@ namespace Hold
 			Copy(a_fg->expressionKeyFrame, f.e);
 			Copy(a_fg->modifierKeyFrame, f.m);
 			Copy(a_fg->phenomeKeyFrame, f.p);
+			f.exprOverride = a_fg->exprOverride;
 			return f;
+		}
+		void WriteSet(RE::BSFaceGenAnimationData* a_fg, const Face& a_f)  // put values back as set values (after a rebuild)
+		{
+			auto put = [](RE::BSFaceGenKeyframeMultiple& k, const std::array<float, kMax>& v) {
+				if (!k.values) return;
+				const std::uint32_t n = std::min(k.count, kMax);
+				for (std::uint32_t i = 0; i < n; ++i) k.values[i] = v[i];
+				k.isUpdated = false;
+			};
+			RE::BSSpinLockGuard lock(a_fg->lock);
+			put(a_fg->expressionKeyFrame, a_f.e);
+			put(a_fg->modifierKeyFrame, a_f.m);
+			put(a_fg->phenomeKeyFrame, a_f.p);
+			if (a_f.exprOverride) a_fg->exprOverride = true;
 		}
 		bool Empty(const Face& a_f)
 		{
@@ -252,6 +280,46 @@ namespace Hold
 			if (g_seen.size() > 256) g_seen.clear();
 		}
 
+		// every frame while a face is held or kept through a rebuild: follow new face data at once (a model rebuild makes new face
+		// data with nothing set; without this the face would show the game's own face until the next 250 ms tick)
+		void Rebind()
+		{
+			const long long now = NowMs();
+			std::vector<Keep> keeps;
+			std::vector<Held> held;
+			{
+				std::lock_guard lk(g_mx);
+				keeps = g_keep;
+				held = g_held;
+			}
+			for (auto& k : keeps) {
+				auto* fg = FaceOf(k.id);
+				if (fg && fg != k.fg) {
+					WriteSet(fg, k.face);
+					g_seen[k.id] = { fg, g_epoch.load(), k.face };
+					k.until = 0;  // done
+					logs::info("hold face: the model was rebuilt, the face set before it was put back");
+				}
+			}
+			for (const auto& h : held) {
+				auto* fg = FaceOf(h.id);
+				if (!fg || fg == h.fg) continue;
+				WriteSet(fg, h.face);  // the new face data starts with the held face set (so a reset in SAM is seen as one)
+				g_seen[h.id] = { fg, g_epoch.load(), h.face };
+				std::lock_guard lk(g_mx);
+				for (auto& x : g_held)
+					if (x.id == h.id) x.fg = fg;
+			}
+			std::lock_guard lk(g_mx);
+			std::erase_if(g_keep, [&](const Keep& k) {
+				if (k.until <= now) return true;
+				for (const auto& d : keeps)
+					if (d.id == k.id && d.until == 0) return true;
+				return false;
+			});
+			g_keepCount.store(static_cast<int>(g_keep.size()));
+		}
+
 		// ------------------------------------------------------------ listeners
 		class MenuSink : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
 		{
@@ -346,11 +414,14 @@ namespace Hold
 			std::thread([] {
 				for (;;) {
 					std::this_thread::sleep_for(std::chrono::milliseconds(8));
-					if (!g_samOpen.load() || !g_enabled.load()) continue;
+					const bool sam = g_samOpen.load() && g_enabled.load();
+					const bool follow = g_count.load() > 0 || g_keepCount.load() > 0;
+					if (!sam && !follow) continue;
 					if (g_watchQueued.exchange(true)) continue;  // one check per frame at most
 					SKSE::GetTaskInterface()->AddTask([] {
 						g_watchQueued.store(false);
-						Watch();
+						if (g_count.load() > 0 || g_keepCount.load() > 0) Rebind();
+						if (g_samOpen.load() && g_enabled.load()) Watch();
 					});
 				}
 			}).detach();
@@ -393,6 +464,18 @@ namespace Hold
 		logs::info("hold face: ready");
 	}
 
+	void KeepFace(RE::Actor* a_actor)
+	{
+		auto* fg = a_actor ? a_actor->GetFaceGenAnimationData() : nullptr;
+		if (!fg) return;
+		const Face f = ReadSet(fg);
+		if (Empty(f)) return;
+		std::lock_guard lk(g_mx);
+		std::erase_if(g_keep, [&](const Keep& k) { return k.id == a_actor->GetFormID(); });
+		g_keep.push_back({ a_actor->GetFormID(), fg, f, NowMs() + 3000 });
+		g_keepCount.store(static_cast<int>(g_keep.size()));
+	}
+
 	void SetEnabled(bool a_on)
 	{
 		if (g_enabled.exchange(a_on) == a_on) return;
@@ -422,38 +505,38 @@ namespace Hold
 	void Tick()
 	{
 		if (!g_installed.load()) return;
-		// a held character unloaded or rebuilt: follow her new face data, or let go
-		std::vector<std::pair<RE::FormID, RE::BSFaceGenAnimationData*>> list;
+		// a held character unloaded: let go (new face data after a rebuild is followed every frame by Rebind)
+		std::vector<RE::FormID> ids;
 		{
 			std::lock_guard lk(g_mx);
-			for (const auto& h : g_held) list.emplace_back(h.id, h.fg);
+			for (const auto& h : g_held) ids.push_back(h.id);
 		}
-		for (const auto& [id, fg] : list) {
-			auto* now = FaceOf(id);
-			if (!now) {
-				LetGo(id, "not loaded any more");
-				continue;
-			}
-			if (now != fg) {
-				std::lock_guard lk(g_mx);
-				for (auto& h : g_held)
-					if (h.id == id) h.fg = now;
-			}
+		for (auto id : ids) {
+			if (!FaceOf(id)) LetGo(id, "not loaded any more");
 		}
 		// self-check: a face is held but the hook never runs (another plugin replaced the face update after this one)
 		static std::uint64_t lastCalls = 0;
 		static int           still = 0;
 		static bool          warned = false;
 		const auto           calls = g_calls.load();
-		if (g_count.load() > 0 && calls == lastCalls) {
+		auto*                ui = RE::UI::GetSingleton();
+		const bool           paused = ui && ui->GameIsPaused();  // a paused game (a menu) updates no faces: not a problem
+		if (g_count.load() > 0 && calls == lastCalls && !paused) {
 			if (++still == 20 && !warned) {
 				warned = true;
+				g_hookWarned.store(true);
 				std::lock_guard lk(g_mx);
 				g_problem = "Hold face is not reaching the face update (another mod replaces it after this plugin).";
 				logs::warn("hold face: the face update hook is not being called");
 			}
-		} else {
+		} else if (calls != lastCalls) {
 			still = 0;
+			if (g_hookWarned.exchange(false)) {
+				warned = false;
+				std::lock_guard lk(g_mx);
+				g_problem.clear();
+				logs::info("hold face: the face update hook runs again");
+			}
 		}
 		lastCalls = calls;
 	}

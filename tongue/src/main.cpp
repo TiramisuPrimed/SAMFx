@@ -16,7 +16,7 @@
 
 namespace
 {
-	constexpr auto kVersion = "1.5.0";
+	constexpr auto kVersion = "1.5.1";
 	const std::filesystem::path kRoot{ "Data/SKSE/Plugins/MoreFacemorphsTongue" };
 	const std::filesystem::path kPresetDir = kRoot / "Presets";
 	const std::filesystem::path kSettingsFile = kRoot / "Settings.ini";
@@ -479,6 +479,7 @@ namespace
 		if (!a_actor || !policy) return;
 		const auto handle = policy->GetHandleForObject(static_cast<RE::VMTypeID>(a_actor->GetFormType()), a_actor);
 		if (handle == policy->EmptyHandle()) return;
+		Hold::KeepFace(a_actor);  // the rebuild gives her new face data with nothing set: the face set now is put back right after
 		RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> none;
 		vm->DispatchMethodCall(handle, "Actor", "QueueNiNodeUpdate", RE::MakeFunctionArguments(), none);
 		logs::info("{}: model rebuild requested", a_actor->GetDisplayFullName());
@@ -574,6 +575,45 @@ namespace
 		a_lines = std::move(out);
 	}
 
+	// TongueLab's tongue pick for a character before a preset: her own file, then _default / _generic, then TongueLab.toml.
+	// With a pick (> 0) TongueLab swaps any other worn tongue for it, until it has re-read the preset's "Use = 0" (it re-reads
+	// every 2.5 s). Putting the preset's tongue on before that makes TongueLab swap it away (1.5.0: the tongue went missing).
+	std::optional<int> UseIn(const std::vector<std::string>& a_lines)
+	{
+		std::string section;
+		for (const auto& l : a_lines) {
+			if (auto sct = SectionOf(l); !sct.empty()) {
+				section = Lower(sct);
+				continue;
+			}
+			if (section == "tongue" && Lower(KeyOf(l)) == "use") return std::atoi(Trim(StripComment(l.substr(l.find('=') + 1))).c_str());
+		}
+		return std::nullopt;
+	}
+	int TongueLabPick(const std::vector<std::string>& a_own)
+	{
+		if (auto u = UseIn(a_own)) return *u;
+		std::error_code ec;
+		for (const char* f : { "_default.toml", "_generic.toml" }) {
+			const auto path = kTongueLabDir / f;
+			if (std::filesystem::exists(path, ec))
+				if (auto u = UseIn(ReadLines(path))) return *u;
+		}
+		const std::filesystem::path global{ "Data/SKSE/Plugins/TongueLab.toml" };
+		if (std::filesystem::exists(global, ec))
+			if (auto u = UseIn(ReadLines(global))) return *u;
+		return 0;
+	}
+
+	// a tongue that goes on a little later (once TongueLab has read the preset)
+	struct PendingWear
+	{
+		std::string                           preset;
+		bool                                  automatic{ false };
+		std::chrono::steady_clock::time_point due;
+	};
+	std::unordered_map<RE::FormID, PendingWear> g_pendingWear;  // game thread only
+
 	// a_preset == nullptr: remove the preset (back to the character's own settings, and off with the tongue the plugin put on)
 	bool ApplyPreset(RE::Actor* a_actor, const Preset* a_preset, bool a_hud, bool a_automatic = false)
 	{
@@ -596,18 +636,26 @@ namespace
 				ourAdded = before.added;
 			}
 		}
+		g_pendingWear.erase(a_actor->GetFormID());
 		if (a_preset) {
 			if (!a_preset->model.empty()) {
 				if (auto* armor = FindTongueArmor(a_preset->model)) {
-					if (!ourTongue.empty() && Lower(ourTongue) != Lower(a_preset->model)) {  // this preset wears another tongue: ours comes off first
-						TakeOffTongue(a_actor, ourTongue, ourAdded, false);
-						ourTongue.clear();
-						ourAdded = false;
-					}
-					bool added = false;
-					if (WearTongue(a_actor, armor, &added)) {
-						ourTongue = a_preset->model;
-						ourAdded = added;
+					const bool wearing = a_actor->GetWornArmor(armor->GetFormID()) != nullptr;
+					if (!wearing && before.preset.empty() && TongueLabPick(lines) > 0) {
+						// TongueLab still has her own tongue pick: the tongue goes on once it has read "Use = 0" below
+						g_pendingWear[a_actor->GetFormID()] = { a_preset->name, a_automatic, std::chrono::steady_clock::now() + std::chrono::milliseconds(3200) };
+						logs::info("{}: {} goes on in 3 seconds, once TongueLab has read the preset (she has a tongue picked in TongueLab)", who, armor->GetName());
+					} else {
+						if (!ourTongue.empty() && Lower(ourTongue) != Lower(a_preset->model)) {  // this preset wears another tongue: ours comes off first
+							TakeOffTongue(a_actor, ourTongue, ourAdded, false);
+							ourTongue.clear();
+							ourAdded = false;
+						}
+						bool added = false;
+						if (WearTongue(a_actor, armor, &added)) {
+							ourTongue = a_preset->model;
+							ourAdded = added;
+						}
 					}
 					SetValue(lines, "Tongue", "Use", "0", &a_preset->name);  // "not chosen": TongueLab keeps the tongue that is worn
 				}
@@ -725,6 +773,7 @@ namespace
 	struct AutoState
 	{
 		int  candidate{ 0 }, count{ 0 }, applied{ 0 }, empty{ 0 };
+		int  gone{ 0 }, rewears{ 0 };  // checks with no tongue worn while the face's preset is on; times it was put back
 		bool checked{ false };  // this run of faces without a marker was already checked for an automatic preset to remove
 	};
 	std::unordered_map<RE::FormID, AutoState> g_auto;  // game thread only
@@ -732,6 +781,51 @@ namespace
 	void NoteManual(RE::Actor* a_actor)
 	{
 		if (a_actor) g_auto[a_actor->GetFormID()].applied = ReadMarker(a_actor);  // the face that is on now does not override a manual choice
+	}
+
+	// the face's preset is on but no tongue is worn any more (something took it off): put it back, at most 3 times per face
+	void CheckTongue(RE::Actor* a_actor, AutoState& a_st, const std::vector<Preset>& a_presets, int a_code)
+	{
+		if (g_pendingWear.contains(a_actor->GetFormID())) return;
+		if (a_actor->GetWornArmor(RE::BGSBipedObjectForm::BipedObjectSlot::kModFaceJewelry)) {
+			a_st.gone = 0;
+			return;
+		}
+		if (++a_st.gone < 8 || a_st.rewears >= 3) return;  // 2 seconds without a tongue
+		a_st.gone = 0;
+		const auto* p = PresetFor(a_presets, a_code);
+		if (!p || p->model.empty()) return;
+		const auto path = FileFor(a_actor, nullptr);
+		std::error_code ec;
+		if (!path || !std::filesystem::exists(*path, ec) || ReadHeader(ReadLines(*path)).preset != p->name) return;  // you changed it: leave it
+		++a_st.rewears;
+		logs::info("{}: the tongue of {} was taken off by something else: putting it back on ({} of 3)", a_actor->GetDisplayFullName(), p->name, a_st.rewears);
+		ApplyPreset(a_actor, p, false, true);
+	}
+
+	void PendingTick()
+	{
+		if (g_pendingWear.empty()) return;
+		const auto              now = std::chrono::steady_clock::now();
+		std::vector<RE::FormID> due;
+		for (const auto& [id, pw] : g_pendingWear)
+			if (now >= pw.due) due.push_back(id);
+		for (auto id : due) {
+			const PendingWear pw = g_pendingWear[id];
+			g_pendingWear.erase(id);
+			auto* a = RE::TESForm::LookupByID<RE::Actor>(id);
+			if (!a || !a->Is3DLoaded()) continue;
+			const auto      path = FileFor(a, nullptr);
+			std::error_code ec;
+			if (!path || !std::filesystem::exists(*path, ec) || ReadHeader(ReadLines(*path)).preset != pw.preset) continue;  // changed since
+			std::vector<Preset> presets;
+			{
+				std::lock_guard lk(g_mx);
+				presets = g_presets;
+			}
+			const auto it = std::find_if(presets.begin(), presets.end(), [&](const Preset& p) { return p.name == pw.preset; });
+			if (it != presets.end()) ApplyPreset(a, &*it, false, pw.automatic);  // TongueLab has "Use = 0" now: the tongue goes on
+		}
 	}
 
 	void AutoTick()
@@ -763,8 +857,13 @@ namespace
 			st.checked = false;
 			st.count = (r == st.candidate) ? st.count + 1 : 1;
 			st.candidate = r;
-			if (st.count < 3 || st.applied == r) return;  // must hold for 3 checks (0.75 s), so lip sync or a passing value never triggers it
+			if (st.applied == r) {  // this face's preset is on already: only make sure its tongue is still worn
+				CheckTongue(a, st, presets, r);
+				return;
+			}
+			if (st.count < 3) return;  // must hold for 3 checks (0.75 s), so lip sync or a passing value never triggers it
 			st.applied = r;
+			st.gone = st.rewears = 0;
 			if (const auto* p = PresetFor(presets, r)) {
 				ApplyPreset(a, p, true, true);
 				return;
@@ -841,6 +940,7 @@ namespace
 	{
 		static int n = 0;
 		++n;
+		PendingTick();
 		AutoTick();
 		Hold::Tick();
 		if (n % 4 == 0) RefreshTarget();     // once a second

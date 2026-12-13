@@ -32,7 +32,7 @@ target("SAMFx")
 -- More Facemorphs - Tongue Presets: a separate, optional plugin.
 -- Built here so it uses the same setup, but released with More Facemorphs, not with the add-on.
 target("MoreFacemorphsTongue")
-    set_version("1.5.0")
+    set_version("1.5.1")
     add_rules("commonlibsse-ng.plugin", {
         name = "MoreFacemorphsTongue",
         author = "TiramisuPrimed",
